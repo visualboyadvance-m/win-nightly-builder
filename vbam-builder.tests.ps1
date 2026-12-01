@@ -2594,4 +2594,53 @@ describe 'script scope reads' {
     }
 }
 
+# Runs the command line a task would run, under the Windows PowerShell the
+# tasks use, with each test script in place of the real one.
+describe 'get-taskaction' {
+    beforeall {
+        $script:ta_dir = join-path ([system.io.path]::gettemppath()) "vbam-taskaction-tests-$PID"
+        ni -itemtype directory "$script:ta_dir/logs" -force | out-null
+
+        function invoke-taskaction([string]$body) {
+            $script_path = join-path $script:ta_dir 'task.ps1'
+            set-content -literalpath $script_path $body
+
+            $action = & $script:vbam {
+                param($root)
+                $saved = $script:ROOT
+                $script:ROOT = $root
+                try     { get-taskaction -noprofile -script placeholder.ps1 -log task.log }
+                finally { $script:ROOT = $saved }
+            } $script:ta_dir
+
+            $arguments = $action.arguments.replace((join-path (split-path $script:vbam.path) 'placeholder.ps1'), $script_path)
+
+            # The command line as one string, the way the task scheduler hands
+            # it over, rather than split into arguments again here.
+            (start-process $action.execute $arguments -wait -passthru -nonewwindow).exitcode
+        }
+    }
+
+    afterall {
+        ri -r -fo $script:ta_dir -ea ignore
+    }
+
+    it 'exits 1 when the script says it failed and exits 1' {
+        invoke-taskaction "'built the rest'`nwrite-error 'nightly failed'`nexit 1" | should -be 1
+    }
+
+    it 'exits 1 when the script throws' {
+        invoke-taskaction "throw 'boom'" | should -be 1
+    }
+
+    it 'exits 0 when the script succeeds after a native command failed' {
+        invoke-taskaction "cmd /c exit 3`n'carried on'" | should -be 0
+    }
+
+    it 'writes what the script printed to the log' {
+        invoke-taskaction "'hello from the task'" | out-null
+        get-content "$script:ta_dir/logs/task.log" -raw | should -match 'hello from the task'
+    }
+}
+
 # vim:set sw=4 et:

@@ -1951,6 +1951,15 @@ function get-hosttriplet {
 # nothing reads as one thing. out-file's default parameter values reach the
 # operator too, so set the encoding there. .NET writes the BOM only at position
 # zero, so appending to an existing log does not sprinkle more through it.
+#
+# A script that fails by saying so and calling exit 1 -- build-nightly.ps1 and
+# vcpkg-daily.ps1 both do, after running everything else they could -- lost
+# that status on the way out: the exit leaves the script, not powershell.exe,
+# and -command then ends on a scriptblock that returned normally, so the task
+# recorded 0. The nightlies of 2026-11-23, 11-24 and 11-27 failed
+# x86-mingw-static and all three show as successful. Check $? after the call:
+# it is false after a script that exited non-zero and, unlike $LASTEXITCODE,
+# not left over from some native command the script ran and got past.
 function get-taskaction {
     param(
 	[parameter(mandatory)][string]$script,
@@ -1967,7 +1976,7 @@ function get-taskaction {
 	-argument (
 	    "$(if ($noprofile) { '-noprofile ' })-executionpolicy remotesigned -command " +
 	    """`$PSDefaultParameterValues['out-file:encoding'] = 'utf8'; " +
-	    "& { try { & '$script_path'$(if ($arguments) { " $arguments" }) } " +
+	    "& { try { & '$script_path'$(if ($arguments) { " $arguments" }); if (-not `$?) { exit 1 } } " +
 	    "catch { write-output (`$_ | out-string); write-output `$_.scriptstacktrace; exit 1 } }""" +
 	    " *>> $script:ROOT/logs/$log")
 }
