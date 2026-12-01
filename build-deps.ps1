@@ -27,6 +27,13 @@ foreach ($triplet in $build_triplets) {
             update-hosttools $build_triplets (get-hosttriplet) $tk `
                 -WholeRun:(test-wholerun @($build_triplets | %{ "$_" }))
 
+            # Then everything else that is out of date, for the reason
+            # vcpkg-daily.ps1 does it: each package and what is built on it
+            # comes back once, from its own triplet's pass below, rather than
+            # once there and again when an upgrade on another triplet reaches
+            # it. Only what these triplets rebuild is removed.
+            remove-stalepackages @($build_triplets | %{ "$_" }) $tk
+
             # update-hosttools leaves the environment on the host triplet.
             enter-buildenv $triplet $tk
         }
@@ -36,7 +43,26 @@ foreach ($triplet in $build_triplets) {
         $ports = get-depports $triplet
 
         invoke-vcpkg --triplet $triplet install --no-binarycaching --recurse --keep-going $ports --allow-unsupported
-        invoke-vcpkg --triplet $triplet upgrade --no-binarycaching ($ports -replace '\[[^\]]+\]','') --no-dry-run --allow-unsupported
+
+        # Whatever is still out of date for this triplet -- what the removal
+        # above had to leave because it reaches a triplet this run does not
+        # build -- before the emulator is built against it. This was a sweep
+        # after every triplet had been built, which built each one against the
+        # stale copies and only then replaced them.
+        #
+        # Every package installed for the triplet named, with this triplet's
+        # environment set: an upgrade with no port named ignores --triplet and
+        # plans a rebuild of every triplet in the tree under this one
+        # environment, which is how the mingw ports once came out compiled
+        # with MSVC and died on kernel32.lib. Feature rows --
+        # "bzip2[tool]:x86-mingw-static" -- carry no version, so the digit in
+        # the pattern leaves them out and this stays port names.
+        $installed = @(vcpkg-list | ?{ $_ -match (":$triplet" + '\s+\d') } |
+                       %{ $_ -replace ':.*','' } | ?{ $_ } | select-object -unique)
+
+        if ($installed) {
+            invoke-vcpkg --triplet $triplet upgrade --no-binarycaching --no-dry-run --allow-unsupported @installed
+        }
 
         $build_dir = join-path $repo_path build-$triplet
 
@@ -49,37 +75,6 @@ foreach ($triplet in $build_triplets) {
         ninja
 
         popd
-    }
-}
-
-# The sweep that catches what went out of date behind the named ports above:
-# the transitive dependencies nothing in $DEP_PORTS asks for by name.
-#
-# A bare `vcpkg upgrade` did this in one command, but an upgrade with no port
-# named ignores --triplet and plans a rebuild of every triplet in the installed
-# tree at once, so all of them built under whichever single environment
-# happened to be set. The mingw ports came out compiled with MSVC and died on
-# kernel32.lib -- and since upgrade removes a package before it rebuilds it,
-# they were left uninstalled rather than merely stale. Repeating the whole bare
-# upgrade afterwards with the mingw environment set, which is what used to
-# follow it, only rebuilt what the first pass had already broken.
-#
-# Ask per triplet instead, with that triplet's environment set and every
-# package installed for it named. Naming them is what keeps the plan inside the
-# triplet: vcpkg widens to the whole tree only when it is given nothing, so
-# never hand it an empty list.
-foreach ($triplet in $build_triplets) {
-    foreach ($tk in $triplet.toolkits) {
-        enter-buildenv $triplet $tk
-
-        # Feature rows -- "bzip2[tool]:x86-mingw-static" -- carry no version, so
-        # the digit in the pattern leaves them out and this stays port names.
-        $installed = @(vcpkg-list | ?{ $_ -match (":$triplet" + '\s+\d') } |
-                       %{ $_ -replace ':.*','' } | ?{ $_ } | select-object -unique)
-
-        if ($installed) {
-            invoke-vcpkg --triplet $triplet upgrade --no-binarycaching --no-dry-run --allow-unsupported @installed
-        }
     }
 }
 
