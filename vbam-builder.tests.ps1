@@ -2589,6 +2589,34 @@ describe 'script scope reads' {
         # get-triplets and the rest.
         @($script:vbam.exportedvariables.keys) | should -be @()
     }
+
+    it 'exports every function of its own that the scripts call' {
+        # vcpkg-daily.ps1 died at its first step under --packages on
+        # 2026-12-01 calling get-dependgraph, which the module defined and
+        # the tests reached from inside it, but never exported.
+        $defined = @(
+            [management.automation.language.parser]::parsefile(
+                "$PSScriptRoot/vbam-builder.psm1", [ref]$null, [ref]$null
+            ).findall({ $args[0] -is [management.automation.language.functiondefinitionast] }, $true) |
+            %{ $_.name }
+        )
+
+        $missing = foreach ($script in gci "$PSScriptRoot/*.ps1" -exclude '*.tests.ps1') {
+            $ast = [management.automation.language.parser]::parsefile($script.fullname, [ref]$null, [ref]$null)
+
+            # A script's own functions shadow the module's names, so leave those out.
+            $own = @($ast.findall({ $args[0] -is [management.automation.language.functiondefinitionast] }, $true) |
+                     %{ $_.name })
+
+            $ast.findall({ $args[0] -is [management.automation.language.commandast] }, $true) |
+                %{ $_.getcommandname() } |
+                ?{ $_ -and $_ -in $defined -and $_ -notin $own -and
+                   -not $script:vbam.exportedfunctions.containskey($_) } |
+                %{ "$($script.name): $_" }
+        }
+
+        @($missing | select-object -unique) | should -be @()
+    }
 }
 
 describe 'remove-stalepackages' {

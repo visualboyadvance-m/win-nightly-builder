@@ -2260,7 +2260,8 @@ set-alias -force gqf     get-qtfeatures
 
 export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-hosttriplet, `
 		              get-depports,get-hostdepports,get-hostports,get-plannedfeatures, `
-		              update-hosttools,remove-stalepackages,get-packagestamps,save-buildlogs, `
+		              update-hosttools,remove-stalepackages,get-dependgraph,get-dependents, `
+		              get-packagestamps,save-buildlogs, `
 		              convertfrom-sftplisting,test-publishneeded,get-remotepackages, `
 		              test-wholerun,get-gitlockpath,test-gitlock,get-vcpkgtrees, `
 		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git,set-buildtemp, `
