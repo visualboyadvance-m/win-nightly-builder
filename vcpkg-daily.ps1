@@ -6,6 +6,24 @@ set-buildtemp
 $erroractionpreference = 'stop'
 $progresspreference    = 'silentlycontinue'
 
+# Only Windows PowerShell's own module directories, when this is Windows
+# PowerShell.
+#
+# Started from a pwsh 7 prompt -- `powershell ./vcpkg-daily.ps1` -- the
+# process inherits pwsh's PSModulePath, which lists PowerShell 7's module
+# directories ahead of Windows PowerShell's. This session gets by on modules
+# already loaded, but each packing thread job autoloads what it calls, finds
+# PowerShell 7's Microsoft.PowerShell.Utility first, cannot load it, and stops
+# on "The term 'new-temporaryfile' is not recognized": a run on 2026-12-01
+# built all twelve wxwidgets packages and published none of them. The
+# scheduled tasks never see this; Task Scheduler gives them the machine's path.
+if ($PSVersionTable.PSEdition -ne 'Core') {
+    $env:PSModulePath = @($env:PSModulePath -split ';' | ?{
+        $_ -and $_ -notmatch '\\PowerShell\\(\d[^\\]*\\)?Modules\\?$' -and
+                $_ -notmatch '\\microsoft\.powershell_[^\\]+\\Modules\\?$'
+    }) -join ';'
+}
+
 # start-threadjob is built into PowerShell 7 but is a gallery module for Windows
 # PowerShell, which is what the scheduled tasks run. Say so here rather than
 # after a night of building, which is where the first packing job would find out.
