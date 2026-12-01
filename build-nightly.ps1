@@ -1,5 +1,8 @@
 import-module -force "$psscriptroot/vbam-builder.psm1"
 
+# Temporary files under the tree Defender excludes; see set-buildtemp.
+set-buildtemp
+
 #$erroractionpreference = 'stop'
 $progresspreference    = 'silentlycontinue'
 

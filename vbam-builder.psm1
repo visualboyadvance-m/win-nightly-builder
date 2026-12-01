@@ -294,6 +294,31 @@ if (-not $env:VCPKG_ROOT) {
 
 set-alias -force vcpkg (join-path $env:VCPKG_ROOT $(if ($iswindows) { 'vcpkg.exe' } else { 'vcpkg' }))
 
+# Point TEMP and TMP at a directory under the source tree, for this process
+# and everything it starts.
+#
+# Defender has C:\source\repos and C:\msys64 excluded, and was still busy
+# through every build: what a build writes outside the trees goes to TEMP --
+# gcc's and lto1's .s and .o for every LTO partition, cl's and link's
+# temporaries, the zips the daily packs, 400 MB of qtbase among them, which
+# Defender opens up and scans member by member, and the nightly's staging.
+# Excluding TEMP itself would also stop it scanning what downloads and
+# installers leave there, which is what it is most for. A directory of the
+# builder's own under the tree that is already excluded keeps the build's
+# files out and everything else in.
+#
+# Called at the top of a build script rather than when the module loads, so
+# that an interactive session importing the module keeps its own TEMP.
+function set-buildtemp {
+    if (-not $iswindows) { return }
+
+    $dir = join-path $script:REPOS_ROOT '.tmp'
+
+    if (-not (test-path $dir)) { ni -it dir $dir -force | out-null }
+
+    $env:TEMP = $env:TMP = (resolve-path $dir).providerpath
+}
+
 # Run vcpkg without letting a progress line abort the caller.
 #
 # Windows PowerShell -- what the scheduled tasks run -- turns a native
@@ -2238,7 +2263,7 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              update-hosttools,remove-stalepackages,get-packagestamps,save-buildlogs, `
 		              convertfrom-sftplisting,test-publishneeded,get-remotepackages, `
 		              test-wholerun,get-gitlockpath,test-gitlock,get-vcpkgtrees, `
-		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git, `
+		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git,set-buildtemp, `
 		              update-checkout,lock-git,unlock-git, `
 		              get-root,get-reposroot,get-triplets,get-androidtriplets,get-buildhosts, `
 		              get-toolkits,get-overlayports,get-lowdiskgb, `
