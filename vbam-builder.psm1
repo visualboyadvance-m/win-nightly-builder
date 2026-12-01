@@ -1765,6 +1765,56 @@ function get-removalspecs([string[]]$lines) {
     }
 }
 
+# The dependency graph `vcpkg depend-info --format=list` prints, as port name
+# to the names of the ports it depends on, out of lines like
+#
+#     qtbase[gui, pcre2]: double-conversion, pcre2, qtbase:host, zlib
+#     pcre2[platform-default-features, jit]:host: vcpkg-cmake:host
+#
+# Port names only, triplets folded together: a host node and a target node of
+# the same port are one port here, and a dependency on the host copy is a
+# dependency on the port. That is the question asked of it -- what has to be
+# rebuilt when a port moves -- and the answer to it crosses triplets the same
+# way: pcre2 on the host rebuilds the host Qt, which rebuilds every cross Qt.
+function get-dependgraph([string[]]$lines, [hashtable]$graph = @{}) {
+    foreach ($line in $lines) {
+        # The node is everything before the first ": " that is outside its
+        # feature brackets; the features can hold ", " but no colon.
+        if ("$line" -notmatch '^([^\s:\[\]]+)(?:\[[^\]]*\])?(?::host)?:(?:\s+(.*))?$') { continue }
+
+        $port = $matches[1]
+        $deps = @("$($matches[2])" -split ',' | %{ ($_.trim() -replace '\[[^\]]*\]','') -replace ':host$','' } | ?{ $_ })
+
+        if (-not $graph.contains($port)) { $graph[$port] = @{} }
+
+        foreach ($d in $deps) { $graph[$port][$d] = $true }
+    }
+
+    $graph
+}
+
+# $roots and every port in $graph that depends on one of them, directly or
+# through others.
+function get-dependents([hashtable]$graph, [string[]]$roots) {
+    $found   = @{}
+    $pending = [system.collections.generic.queue[string]]::new()
+
+    foreach ($r in $roots) { if (-not $found.contains($r)) { $found[$r] = $true; $pending.enqueue($r) } }
+
+    while ($pending.count) {
+        $port = $pending.dequeue()
+
+        foreach ($node in $graph.keys) {
+            if (-not $found.contains($node) -and $graph[$node].contains($port)) {
+                $found[$node] = $true
+                $pending.enqueue($node)
+            }
+        }
+    }
+
+    @($found.keys | sort-object)
+}
+
 # Out-of-date packages taken out before any pass builds, so that each one and
 # everything built on it is compiled once, by the pass it belongs to.
 #
@@ -1793,16 +1843,20 @@ function get-removalspecs([string[]]$lines) {
 # dependencies it is going to keep, and the upgrades in the passes find
 # nothing left to do.
 #
-# Only where the run puts everything back. A removal reaching a package of a
-# triplet the run does not build, or a run narrowed with --packages or
-# --skip-packages, would leave packages deleted that nothing reinstalls -- the
-# 39 packages `--triplets x86-mingw-static --packages sdl3` once took out.
-# Such a package is left installed and reported, and the per-pass upgrades see
-# to it as before. Packages no list wants any longer go with their dependency
-# and do not come back, as they do under update-hosttools.
+# Only where the run puts everything back. A removal reaching a package the run
+# does not build would leave it deleted with nothing to reinstall it -- the 39
+# packages `--triplets x86-mingw-static --packages sdl3` once took out. The run
+# builds the triplets in $run_triplets; of those, only the ports in $ports when
+# it is narrowed to them (--packages, which vcpkg-daily.ps1 widens to all their
+# dependents, so a removal inside it is one the run rebuilds), and none in
+# $exclude (--skip-packages). A package whose removal would reach past that is
+# left installed and reported, and the per-pass upgrades see to it as before.
+# Packages no list wants any longer go with their dependency and do not come
+# back, as they do under update-hosttools.
 #
 # $vcpkg runs vcpkg, and is a parameter only so the tests can stand in for it.
-function remove-stalepackages([string[]]$run_triplets, [alias('tk')][string]$toolkit, [switch]$Narrowed,
+function remove-stalepackages([string[]]$run_triplets, [alias('tk')][string]$toolkit,
+                              [string[]]$ports = @(), [string[]]$exclude = @(),
                               [scriptblock]$vcpkg = { invoke-vcpkg @args }) {
     $label = "$(if ($toolkit) { " ($toolkit)" })"
 
@@ -1811,21 +1865,18 @@ function remove-stalepackages([string[]]$run_triplets, [alias('tk')][string]$too
     # the host packages that triplet needs.
     $rebuilt = @($run_triplets | %{ "$_" })
 
-    # A stale package of a triplet outside the run is that triplet's own
-    # run's business.
-    $stale = @(get-stalespecs @(& $vcpkg update 2>&1 | %{ "$_" }) |
-                   ?{ ($_ -replace '^[^:]+:','') -in $rebuilt })
+    $is_rebuilt = {
+        param($spec)
+        $name, $triplet = $spec -split ':', 2
+        ($triplet -in $rebuilt) -and ((-not $ports) -or ($name -in $ports)) -and ($name -notin $exclude)
+    }.GetNewClosure()
+
+    # A stale package the run does not build is some other run's business.
+    $stale = @(get-stalespecs @(& $vcpkg update 2>&1 | %{ "$_" }) | ?{ & $is_rebuilt $_ })
 
     if (-not $stale) { return }
 
     "Out of date$label`: $($stale -join ', ')"
-
-    if ($Narrowed) {
-        write-warning ("not removing the out-of-date packages up front$label`: this run is narrowed " +
-                       "with --packages or --skip-packages and would not rebuild what they take with " +
-                       "them. The per-pass upgrades rebuild them as before.")
-        return
-    }
 
     $removed = @{}
 
@@ -1837,7 +1888,7 @@ function remove-stalepackages([string[]]$run_triplets, [alias('tk')][string]$too
         # Already gone, taken out with something removed before it.
         if (-not $plan) { continue }
 
-        $outside = @($plan | ?{ ($_ -replace '^[^:]+:','') -notin $rebuilt })
+        $outside = @($plan | ?{ -not (& $is_rebuilt $_) })
 
         if ($outside) {
             write-warning ("leaving $spec installed$label`: removing it takes $($outside -join ', ') " +

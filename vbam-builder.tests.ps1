@@ -2643,11 +2643,11 @@ describe 'remove-stalepackages' {
             @{ vcpkg = $vcpkg; state = $state }
         }
 
-        function script:run_remove($fake, [string[]]$triplets, [switch]$Narrowed) {
+        function script:run_remove($fake, [string[]]$triplets, [string[]]$ports = @(), [string[]]$exclude = @()) {
             & $script:vbam {
-                param($t, $v, $n)
-                remove-stalepackages $t '' -Narrowed:$n -vcpkg $v
-            } $triplets $fake.vcpkg $Narrowed.IsPresent 3>&1 | out-string
+                param($t, $v, $p, $x)
+                remove-stalepackages $t '' -ports $p -exclude $x -vcpkg $v
+            } $triplets $fake.vcpkg $ports $exclude 3>&1 | out-string
         }
     }
 
@@ -2718,14 +2718,45 @@ describe 'remove-stalepackages' {
         $out | should -not -match 'leaving'
     }
 
-    it 'removes nothing in a run narrowed by package' {
-        # --packages sdl3 rebuilds sdl3, not whatever a removal took with it.
-        $fake = fake_vcpkg @('pcre2:x64-windows') @{} @('pcre2:x64-windows')
+    it 'removes within the ports a narrowed run builds' {
+        # --packages pcre2, widened to its dependents, rebuilds qtbase too.
+        $fake = fake_vcpkg @('pcre2:x64-windows') `
+            @{ 'pcre2:x64-windows' = @('qtbase:x64-windows') } `
+            @('pcre2:x64-windows', 'qtbase:x64-windows')
 
-        $out = run_remove $fake @('x64-windows') -Narrowed
+        run_remove $fake @('x64-windows') -ports @('pcre2', 'qtbase') | out-null
+
+        $fake.state.removed | should -be @('pcre2:x64-windows')
+    }
+
+    it 'leaves a package installed when its removal reaches past the ports the run builds' {
+        # --packages sdl3 rebuilds sdl3, not whatever a removal took with it.
+        $fake = fake_vcpkg @('pcre2:x64-windows') `
+            @{ 'pcre2:x64-windows' = @('qtbase:x64-windows') } `
+            @('pcre2:x64-windows', 'qtbase:x64-windows')
+
+        $out = run_remove $fake @('x64-windows') -ports @('pcre2')
 
         $fake.state.removed | should -be @()
-        $out | should -match 'narrowed'
+        $out | should -match 'leaving pcre2:x64-windows installed'
+    }
+
+    it 'leaves the stale packages of ports outside the selection alone' {
+        $fake = fake_vcpkg @('zlib:x64-windows') @{} @('zlib:x64-windows')
+
+        run_remove $fake @('x64-windows') -ports @('sdl3') | should -be ''
+        $fake.state.removed | should -be @()
+    }
+
+    it 'does not remove what --skip-packages skips, or takes it along' {
+        $fake = fake_vcpkg @('x265:x64-windows', 'ffmpeg:x64-windows') `
+            @{ 'x265:x64-windows' = @('ffmpeg:x64-windows') } `
+            @('x265:x64-windows', 'ffmpeg:x64-windows')
+
+        $out = run_remove $fake @('x64-windows') -exclude @('ffmpeg')
+
+        $fake.state.removed | should -be @()
+        $out | should -match 'leaving x265:x64-windows installed'
     }
 
     it 'does nothing when nothing is stale' {
@@ -2733,6 +2764,54 @@ describe 'remove-stalepackages' {
 
         run_remove $fake @('x64-windows') | should -be ''
         $fake.state.removed | should -be @()
+    }
+}
+
+describe 'get-dependgraph' {
+    beforeall {
+    # vcpkg depend-info --format=list, captured from the v143 tree.
+    $script:depend_out = @(
+        'vcpkg-cmake:host: '
+        'egl-registry: '
+        'pcre2[platform-default-features, jit]:host: vcpkg-cmake:host, vcpkg-cmake-config:host'
+        'qtbase[async-io, gui, pcre2]:host: pcre2:host, vcpkg-cmake:host, zlib:host'
+        'opengl-registry: egl-registry'
+        'curl[openssl]: openssl, vcpkg-cmake:host, zlib'
+        'qtbase[gui, doubleconversion, pcre2, thread]: double-conversion, pcre2, qtbase:host, zlib'
+    )
+    }
+
+    it 'reads ports and their dependencies, features and triplets folded away' {
+        $g = & $script:vbam { param($l) get-dependgraph $l } $script:depend_out
+        @($g['qtbase'].keys | sort-object) | should -be @('double-conversion', 'pcre2', 'qtbase', 'vcpkg-cmake', 'zlib')
+        @($g['curl'].keys | sort-object)   | should -be @('openssl', 'vcpkg-cmake', 'zlib')
+        $g.contains('egl-registry')        | should -be $true
+        $g['egl-registry'].count           | should -be 0
+    }
+
+    it 'takes the dependents of a port, through others and across host edges' {
+        # pcre2 on the host rebuilds the host Qt, which every cross Qt builds on.
+        $deps = & $script:vbam {
+            param($l)
+            get-dependents (get-dependgraph $l) @('pcre2')
+        } $script:depend_out
+        $deps | should -be @('pcre2', 'qtbase')
+    }
+
+    it 'takes a port that only arrives under another' {
+        $deps = & $script:vbam {
+            param($l)
+            get-dependents (get-dependgraph $l) @('openssl')
+        } $script:depend_out
+        $deps | should -be @('curl', 'openssl')
+    }
+
+    it 'adds nothing to a port nothing depends on' {
+        $deps = & $script:vbam {
+            param($l)
+            get-dependents (get-dependgraph $l) @('curl')
+        } $script:depend_out
+        $deps | should -be @('curl')
     }
 }
 

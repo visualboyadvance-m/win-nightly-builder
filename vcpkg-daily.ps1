@@ -58,10 +58,8 @@ $force_build = if ($filtered_args[0] -match '^--?f') { $true} else { $false }
 
 $build_triplets = resolve-triplets @filtered_args
 
-if ($packages) {
-    $unknown = $packages | ?{ $_ -notin (get-allportnames) }
-    if ($unknown) { write-error "Unknown package(s): $($unknown -join ', ')" -ea stop }
-}
+# --packages is checked further down, against the dependency graph rather
+# than the lists: see $package_closure.
 if ($skip_packages) {
     $unknown = $skip_packages | ?{ $_ -notin (get-allportnames) }
     if ($unknown) { write-error "Unknown skip package(s): $($unknown -join ', ')" -ea stop }
@@ -73,10 +71,19 @@ if ($skip_packages) {
 # glslang's compilers run on the builder, so only the host triplets get a copy.
 # The --packages/--skip-packages filters then apply to whichever list that is.
 function get-selectedports([alias('t')][string]$triplet) {
-    $ports = @(get-depports $triplet) + @(get-hostdepports $triplet)
-    if ($script:packages)      { $ports = $ports | ?{ ($_ -replace '\[[^\]]+\]','') -in $script:packages } }
-    if ($script:skip_packages) { $ports = $ports | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:skip_packages } }
-    @($ports)
+    @(@(get-depports $triplet) + @(get-hostdepports $triplet) | ?{ test-portwanted $_ })
+}
+
+# Whether the --packages and --skip-packages filters keep a list entry.
+# --packages keeps the entries in $package_closure: the packages it names and
+# everything depending on them, worked out below.
+function test-portwanted([string]$spec) {
+    $name = $spec -replace '\[[^\]]+\]',''
+
+    if ($null -ne $script:package_closure -and $name -notin $script:package_closure) { return $false }
+    if ($script:skip_packages -and $name -in $script:skip_packages) { return $false }
+
+    $true
 }
 
 # The host halves of the Android cross builds, for a triplet that can host one.
@@ -87,7 +94,7 @@ function get-selectedports([alias('t')][string]$triplet) {
 # x86-windows on Windows, whichever of them this builder itself runs on -- can
 # fetch its Qt tools instead of compiling them. No desktop build asks for any of
 # it, which is why a default run has to name them.
-function get-androidhostports([alias('t')][string]$triplet) {
+function get-androidhostports([alias('t')][string]$triplet, [switch]$All) {
     if ("$triplet" -notin (get-buildhosts)) { return @() }
 
     $ports = @(get-hostports (get-androidtriplets) $triplet)
@@ -100,8 +107,8 @@ function get-androidhostports([alias('t')][string]$triplet) {
 
     # The same filters the triplet's own list gets: these are part of what a
     # host triplet builds, so --packages/--skip-packages select within them too.
-    if ($script:packages)      { $ports = $ports | ?{ ($_ -replace '\[[^\]]+\]','') -in $script:packages } }
-    if ($script:skip_packages) { $ports = $ports | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:skip_packages } }
+    # -All skips them, for the graph the --packages check is made against.
+    if (-not $All) { $ports = $ports | ?{ test-portwanted $_ } }
 
     @($ports)
 }
@@ -137,6 +144,59 @@ function get-heldbackports([alias('t')][string]$triplet, [string[]]$added) {
     if (@(vcpkg-list | ?{ $_ -match ':[^\s]+-android(\s|$)' })) { return $added }
 
     @(@(get-hostports (get-androidtriplets) $triplet -Tools) -replace '\[[^\]]+\]','' | ?{ $_ -in $added })
+}
+
+# --packages takes any port the run's dependency graph holds, named by a list
+# or not -- openssl, pcre2, x265 -- and selects it with everything that depends
+# on it.
+#
+# It used to take only the names on the lists and select only those. That
+# missed both ways: a port arriving under another (openssl under curl) could
+# not be asked for at all, and a named one was rebuilt without what is built
+# on it -- `--packages openssl` would have left curl and wxwidgets linking the
+# copy it replaced, unpublished as rebuilt. vcpkg upgrade does rebuild
+# dependents, but a dependent that is not selected is not packaged, and since
+# the removal of stale packages up front only works within what the run
+# rebuilds, a run that rebuilds dependents has to select them.
+#
+# The graph is vcpkg's own, from depend-info over each triplet's whole list,
+# with triplets folded into port names: a dependency of the host copy is a
+# dependency of the port. The selection is then every list entry the closure
+# holds; a port no list names is not added to any list, the entries depending
+# on it bring it in with install --recurse, and each pass upgrades it by name
+# before building on it.
+$package_closure = $null
+
+if ($packages) {
+    $graph = @{}
+
+    foreach ($t in $build_triplets) {
+        enter-buildenv $t @($t.toolkits)[0]
+
+        $specs = @(get-depports $t) + @(get-hostdepports $t) + @(get-androidhostports $t -All)
+
+        $lines = @(invoke-vcpkg depend-info @specs --triplet $t --host-triplet (get-hosttriplet) `
+                       --format=list 2>&1 | %{ "$_" })
+
+        if ($lastexitcode -ne 0) {
+            write-error ("could not read the dependency graph for ${t}: " +
+                         (($lines | select-object -last 5) -join "`n")) -ea stop
+        }
+
+        $graph = get-dependgraph $lines $graph
+    }
+
+    exit-buildenv
+
+    $unknown = @($packages | ?{ -not $graph.contains($_) })
+    if ($unknown) {
+        write-error ("Unknown package(s): $($unknown -join ', '): not in the dependency graph of " +
+                     "$(@($build_triplets) -join ', ')") -ea stop
+    }
+
+    $package_closure = @(get-dependents $graph $packages)
+
+    "INFO: --packages $($packages -join ',') selects these with their dependents: $($package_closure -join ', ')"
 }
 
 $selected_port_names = @($build_triplets | %{ get-selectedports $_ }) -replace '\[[^\]]+\]','' | select-object -unique
@@ -740,7 +800,9 @@ foreach ($triplet in $build_triplets) {
             # and what is built on it is compiled once, by its own triplet's
             # pass, rather than once there and again when an upgrade on
             # another triplet reaches it. See remove-stalepackages.
-            remove-stalepackages $build_triplets $tk -Narrowed:($packages -or $skip_packages)
+            # Within the selection: --packages widened to its dependents is
+            # what the run rebuilds, so a removal inside it comes back.
+            remove-stalepackages $build_triplets $tk -ports @($package_closure) -exclude $skip_packages
 
             # update-hosttools leaves the environment on the host triplet.
             enter-buildenv $triplet $tk
@@ -790,6 +852,25 @@ foreach ($triplet in $build_triplets) {
 
             foreach ($port in @($build_port_names | ?{ $_ -in $host_installed })) {
                 update-port $host_t $host_t $port
+            }
+        }
+
+        # A port --packages names that no list does, upgraded by name before
+        # anything is built on it. The entries depending on it are selected
+        # and bring it in, but install takes an installed copy as it finds it;
+        # this is what moves it, and the upgrade rebuilds those entries with
+        # it, so the installs below find them current. Where the removal up
+        # front already took it, there is nothing installed to upgrade and the
+        # installs build it fresh.
+        if ($packages) {
+            $installed_here = @(vcpkg-list | ?{ $_ -match (":$triplet" + '\s+\d') } | %{ $_ -replace ':.*','' })
+
+            foreach ($port in @($packages | ?{ $_ -notin $build_port_names -and $_ -in $installed_here })) {
+                update-port $triplet $host_t $port
+
+                if ($LASTEXITCODE -ne 0) {
+                    write-warning "${port}:${triplet}: vcpkg upgrade exited $LASTEXITCODE"
+                }
             }
         }
 
