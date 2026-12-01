@@ -1387,7 +1387,12 @@ foreach ($unit in @($pack_units.values | sort-object Toolkit, Triplet)) {
                     # the chunk, which now holds other packages too.
                     $batch_lines += "-rm $rdir/${pkg}_*"
                 }
-                $batch_lines += "put $($zip.FullName) $rdir/$zip_name"
+                # Forward slashes, which every sftp reads as a path. MSYS2's
+                # takes a backslash in a batch line as an escape and drops it
+                # -- "C:sourcerepos.tmp..." -- and it is the sftp a run
+                # started from a bash shell finds first; Windows' own
+                # OpenSSH reads either.
+                $batch_lines += "put `"$($zip.FullName -replace '\\','/')`" $rdir/$zip_name"
                 $batch_lines += "chmod 664 $rdir/$zip_name"
             }
 
