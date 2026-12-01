@@ -736,6 +736,12 @@ foreach ($triplet in $build_triplets) {
 
             update-hosttools $build_triplets $host_t $tk -WholeRun:$whole_run
 
+            # Then everything else that is out of date, so that each package
+            # and what is built on it is compiled once, by its own triplet's
+            # pass, rather than once there and again when an upgrade on
+            # another triplet reaches it. See remove-stalepackages.
+            remove-stalepackages $build_triplets $tk -Narrowed:($packages -or $skip_packages)
+
             # update-hosttools leaves the environment on the host triplet.
             enter-buildenv $triplet $tk
         }

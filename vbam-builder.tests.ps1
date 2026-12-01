@@ -1196,16 +1196,13 @@ describe 'get-depports' {
         }
     }
 
-    it 'gives every triplet a curl, an openssl and an expat' {
+    it 'gives every triplet a curl and an expat' {
         # The emulator names curl and expat for every target: curl is the
-        # updater's transport and expat parses the appcast. openssl is named
-        # here rather than there because curl is what asks for it -- but a
-        # consumer restoring curl without an openssl beside it compiles
-        # OpenSSL from source, so it needs a package of its own on every
-        # triplet all the same.
+        # updater's transport and expat parses the appcast. openssl comes in
+        # under curl[core,openssl] and is packaged with everything else
+        # installed, so it needs no name of its own.
         foreach ($t in @(get-triplets) + @(get-androidtriplets)) {
             port_names (get-depports $t) | should -contain 'curl'
-            port_names (get-depports $t) | should -contain 'openssl'
             port_names (get-depports $t) | should -contain 'expat'
         }
     }
@@ -2591,6 +2588,151 @@ describe 'script scope reads' {
         # without a word. What it has to say now, it says through get-root,
         # get-triplets and the rest.
         @($script:vbam.exportedvariables.keys) | should -be @()
+    }
+}
+
+describe 'remove-stalepackages' {
+    beforeall {
+        # vcpkg's own output, captured from the v143 tree on 2026-12-01.
+        $script:update_out = @(
+            'Using local port versions. To update the local ports, use `git pull`.'
+            'The following packages differ from their port versions:'
+            "`tegl-registry:x64-windows-static  2025-05-27 -> 2026-11-06"
+            "`topengl-registry:x86-windows-static 2026-01-26 -> 2026-08-03"
+            "`tpcre2:x64-windows               10.49#2 -> 10.49#3"
+        )
+
+        # What a stand-in vcpkg knows: which packages are installed, and which
+        # each one's removal takes with it. It answers update from $stale and
+        # remove --dry-run from what is still installed, and records the real
+        # removals.
+        function script:fake_vcpkg([string[]]$stale, [hashtable]$dependents, [string[]]$installed) {
+            $state = @{ installed = [system.collections.generic.list[string]]$installed; removed = @() }
+
+            $vcpkg = {
+                $global:LASTEXITCODE = 0
+
+                if ($args[0] -eq 'update') {
+                    'The following packages differ from their port versions:'
+                    $stale | %{ "`t$_    1.0 -> 1.1" }
+                    return
+                }
+
+                $spec = $args[-1]
+
+                if ($spec -notin $state.installed) {
+                    'The following packages are not installed:'
+                    "    $spec"
+                    return
+                }
+
+                $plan = @($spec) + @($dependents[$spec] | ?{ $_ -in $state.installed })
+
+                if ($args -contains '--dry-run') {
+                    'The following packages will be removed:'
+                    "    $spec"
+                    $plan | select -skip 1 | %{ "  * $_" }
+                    'warning: Additional packages (*) need to be removed to complete this operation.'
+                    return
+                }
+
+                $state.removed += $spec
+                $plan | %{ [void]$state.installed.remove($_) }
+            }.GetNewClosure()
+
+            @{ vcpkg = $vcpkg; state = $state }
+        }
+
+        function script:run_remove($fake, [string[]]$triplets, [switch]$Narrowed) {
+            & $script:vbam {
+                param($t, $v, $n)
+                remove-stalepackages $t '' -Narrowed:$n -vcpkg $v
+            } $triplets $fake.vcpkg $Narrowed.IsPresent 3>&1 | out-string
+        }
+    }
+
+    it 'reads the stale packages out of vcpkg update' {
+        & $script:vbam { param($l) get-stalespecs $l } $script:update_out |
+            should -be @('egl-registry:x64-windows-static', 'opengl-registry:x86-windows-static', 'pcre2:x64-windows')
+    }
+
+    it 'reads what remove --dry-run would take, dependents included' {
+        $out = @(
+            'The following packages will be removed:'
+            '    pcre2:x64-windows'
+            '  * qtbase:x64-windows-static'
+            '  * qttools:x64-windows'
+            'warning: Additional packages (*) need to be removed to complete this operation.'
+        )
+        & $script:vbam { param($l) get-removalspecs $l } $out |
+            should -be @('pcre2:x64-windows', 'qtbase:x64-windows-static', 'qttools:x64-windows')
+    }
+
+    it 'reads nothing to remove when the package is not installed' {
+        # vcpkg lists it indented just like a removal, under another heading.
+        $out = @('The following packages are not installed:', '    zzzz:x64-windows')
+        & $script:vbam { param($l) get-removalspecs $l } $out | should -be $null
+    }
+
+    it 'removes a stale dependency with its dependents across triplets' {
+        # The pcre2 of 2026-11-24: the host copy going stale takes every
+        # triplet's Qt with it, which the passes then build once each.
+        $fake = fake_vcpkg @('pcre2:x64-windows') `
+            @{ 'pcre2:x64-windows' = @('qtbase:x64-windows', 'qtbase:x64-mingw-static') } `
+            @('pcre2:x64-windows', 'qtbase:x64-windows', 'qtbase:x64-mingw-static', 'zlib:x64-windows')
+
+        run_remove $fake @('x64-mingw-static', 'x64-windows') | out-null
+
+        $fake.state.removed   | should -be @('pcre2:x64-windows')
+        $fake.state.installed | should -be @('zlib:x64-windows')
+    }
+
+    it 'does not remove again what an earlier removal already took' {
+        $fake = fake_vcpkg @('pcre2:x64-windows', 'qtbase:x64-windows') `
+            @{ 'pcre2:x64-windows' = @('qtbase:x64-windows') } `
+            @('pcre2:x64-windows', 'qtbase:x64-windows')
+
+        run_remove $fake @('x64-windows') | out-null
+
+        $fake.state.removed | should -be @('pcre2:x64-windows')
+    }
+
+    it 'leaves a package installed when its removal reaches a triplet the run does not build' {
+        # Nothing in the run would put qtbase:arm64-windows back.
+        $fake = fake_vcpkg @('pcre2:x64-windows') `
+            @{ 'pcre2:x64-windows' = @('qtbase:arm64-windows') } `
+            @('pcre2:x64-windows', 'qtbase:arm64-windows')
+
+        $out = run_remove $fake @('x64-windows')
+
+        $fake.state.removed | should -be @()
+        $out | should -match 'leaving pcre2:x64-windows installed'
+    }
+
+    it 'leaves the stale packages of triplets outside the run to their own runs' {
+        $fake = fake_vcpkg @('pcre2:arm64-windows') @{} @('pcre2:arm64-windows')
+
+        $out = run_remove $fake @('x64-windows')
+
+        $fake.state.removed | should -be @()
+        $out | should -not -match 'leaving'
+    }
+
+    it 'removes nothing in a run narrowed by package' {
+        # --packages sdl3 rebuilds sdl3, not whatever a removal took with it.
+        $fake = fake_vcpkg @('pcre2:x64-windows') @{} @('pcre2:x64-windows')
+
+        $out = run_remove $fake @('x64-windows') -Narrowed
+
+        $fake.state.removed | should -be @()
+        $out | should -match 'narrowed'
+    }
+
+    it 'does nothing when nothing is stale' {
+        $fake = fake_vcpkg @() @{} @('zlib:x64-windows')
+
+        run_remove $fake @('x64-windows') | should -be ''
+        $fake.state.removed | should -be @()
     }
 }
 

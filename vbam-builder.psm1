@@ -42,14 +42,17 @@ $REPOS_ROOT     = $ROOT + '/source/repos'
 # named here and not there are the other way round -- extra features on things
 # wxWidgets only pulls in transitively -- and cost the consumer nothing.
 #
-# x264 and x265 are named for the reason tiff is below: they only ever arrive
-# under ffmpeg[x264,x265], and vcpkg upgrade rebuilds the packages it is given
-# and their dependents, never their already-installed dependencies. Unnamed,
-# they were pinned at whatever version first got installed -- x265 sat at 4.1
-# while the overlay was at 4.3 -- and each overlay bump rebuilt ffmpeg against
-# the stale copy instead, since a dependency's ABI feeds into ffmpeg's own.
-# Their default features are what ffmpeg asks for (x264's asm and gpl, x265 has
-# none), so naming them bare changes nothing about how they are built.
+# Nothing is named here merely to keep it upgraded. x264, x265 and openssl
+# were, and tiff and vulkan-headers on Linux: vcpkg upgrade rebuilds the
+# packages it is given and their dependents, never their already-installed
+# dependencies, so a port that only ever arrived transitively stayed at
+# whatever version first got installed -- x265 sat at 4.1 while the overlay was
+# at 4.3, and each overlay bump rebuilt ffmpeg against the stale copy.
+# vcpkg-daily.ps1 now takes every out-of-date package out before it builds
+# anything (see remove-stalepackages), and install --recurse brings a missing
+# dependency back at the current version, so they come back current unnamed --
+# and are packaged and published all the same, the packing step taking
+# everything installed rather than the names on this list.
 #
 # What the emulator links out of Qt, named outright instead of taking vcpkg's
 # default feature set. `core` is the token that turns the defaults off; every
@@ -132,15 +135,7 @@ elseif ($islinux) {
 # schannel at all: XP's stops at TLS 1.0 and SHA-1 certificates, so a curl
 # built on it reaches nothing on today's web. OpenSSL brings its own TLS and
 # its own trust store.
-#
-# openssl is named after it for the reason tiff and vulkan-headers are: it
-# only ever arrived behind another port, so it was upgraded only when curl
-# happened to drag it along, and a run selecting ports by name -- --packages
-# curl -- built it without publishing it. Every triplet's curl links it now,
-# so a consumer restoring curl and not finding an openssl beside it compiles
-# OpenSSL from source, which is the one thing these packages exist to spare
-# it.
-$DEP_PORTS      = echo zlib bzip2 'liblzma[tools]' lua pthreads 'curl[core,openssl]' openssl expat 'sdl3[vulkan,libusb]' faudio gettext-libintl "qtbase[$($QT_FEATURES -join ',')]" qttools nanosvg 'wxwidgets[core]' openal-soft x264 x265 'ffmpeg[x264,x265]'
+$DEP_PORTS      = echo zlib bzip2 'liblzma[tools]' lua pthreads 'curl[core,openssl]' expat 'sdl3[vulkan,libusb]' faudio gettext-libintl "qtbase[$($QT_FEATURES -join ',')]" qttools nanosvg 'wxwidgets[core]' openal-soft 'ffmpeg[x264,x265]'
 
 # Ports the XP target never gets, whatever the rest of the host list holds.
 #
@@ -164,22 +159,16 @@ $XP_SKIP_PORTS  = 'qtbase','qttools'
 $COMMON_DEP_PORTS = $DEP_PORTS
 
 if ($islinux) {
-    # tiff only arrives transitively here, via wxwidgets and gdk-pixbuf. Build
-    # it explicitly so it is upgraded by name along with the rest, and so the
-    # vcpkg copy is in place before anything that links it.
-    $DEP_PORTS  = @('gtk3[wayland]', 'tiff') + $DEP_PORTS
+    $DEP_PORTS  = @('gtk3[wayland]') + $DEP_PORTS
 }
 
 if ($iswindows) {
     $DEP_PORTS  = @('vulkan') + $DEP_PORTS
 } elseif ($islinux) {
-    # vulkan-headers is named, though vulkan-loader pulls it in anyway, so that
-    # it is upgraded by name. vcpkg install treats a dependency as satisfied
-    # once any version of it is installed, so a header copy that only ever
-    # arrived transitively stayed at 1.4.357 while the overlay's loader moved
-    # to 1.4.363, whose CMake then could not find Vulkan::Headers and failed
-    # every daily, taking the vulkan stub down with it.
-    $DEP_PORTS  = @('vulkan') + @('vulkan-headers') + @('vulkan-loader[wayland,xlib,xcb]') + $DEP_PORTS
+    # vulkan-headers is not named although the loader needs a matching one --
+    # 1.4.357 headers under a 1.4.363 loader fail its CMake -- for the reason
+    # the note above $DEP_PORTS gives.
+    $DEP_PORTS  = @('vulkan') + @('vulkan-loader[wayland,xlib,xcb]') + $DEP_PORTS
 } elseif ($ismacos) {
     $DEP_PORTS  = @('vulkan-headers') + @('moltenvk') + $DEP_PORTS
 }
@@ -198,9 +187,8 @@ $DEP_PORT_NAMES = $DEP_PORTS -replace '\[[^\]]+\]',''
 # -- wxQt is still the wx backend on this target, and the target's copy is
 # still what gets the *host* Qt built, since vcpkg records qtbase:<host> as a
 # host dependency of qtbase:*-android and both moc and androiddeployqt run on
-# the build machine. tiff is named for the reason it is on Linux: wx links it,
-# and naming it keeps it upgraded by name instead of only ever arriving
-# transitively.
+# the build machine.
+#
 # SDL3 drops its libusb feature here: on Android the HID backend is the Java one
 # under org/libsdl/app, which the APK carries itself, and the feature only turns
 # on SDL_HIDAPI_LIBUSB. The port is not platform-gated, so asking for it builds
@@ -225,7 +213,7 @@ $DEP_PORT_NAMES = $DEP_PORTS -replace '\[[^\]]+\]',''
 $ANDROID_QT_FEATURES = @($COMMON_QT_FEATURES | ?{ $_ -ne 'network' }) +
                        @('egl', 'gles2', 'testlib')
 
-$ANDROID_DEP_PORTS = @('vulkan', 'tiff') +
+$ANDROID_DEP_PORTS = @('vulkan') +
                      ($COMMON_DEP_PORTS `
                          -replace '^sdl3\[.*\]$', 'sdl3[vulkan]' `
                          -replace '^qtbase\[.*\]$', "qtbase[$($ANDROID_QT_FEATURES -join ',')]")
@@ -1737,6 +1725,143 @@ function update-hosttools([string[]]$run_triplets, [alias('ht')][string]$host_tr
     }
 }
 
+# The installed packages `vcpkg update` reports as differing from their ports,
+# as "<port>:<triplet>", out of lines like
+#
+#     pcre2:x64-windows                                 10.49#2 -> 10.49#3
+#
+# Taken apart here rather than where it is read so it can be tested without a
+# vcpkg to run.
+function get-stalespecs([string[]]$lines) {
+    foreach ($line in $lines) {
+        if ("$line" -match '^\s+([^\s:\[\]]+)(?:\[[^\]]*\])?:(\S+)\s+\S+\s+->\s+\S+') {
+            "$($matches[1]):$($matches[2])"
+        }
+    }
+}
+
+# The packages `vcpkg remove --dry-run --recurse` says it would take out, as
+# "<port>:<triplet>", out of
+#
+#     The following packages will be removed:
+#         pcre2:x64-windows
+#       * qtbase:x64-windows
+#
+# Only that section: a spec that is not installed comes back indented the same
+# way under "The following packages are not installed:", and is nothing to
+# remove.
+function get-removalspecs([string[]]$lines) {
+    $in_removed = $false
+
+    foreach ($line in $lines) {
+        if ("$line" -match '^\S') {
+            $in_removed = "$line" -match 'will be removed:'
+            continue
+        }
+
+        if ($in_removed -and "$line" -match '^\s+\*?\s*([^\s:\[\]]+)(?:\[[^\]]*\])?:([^\s@]+)\s*$') {
+            "$($matches[1]):$($matches[2])"
+        }
+    }
+}
+
+# Out-of-date packages taken out before any pass builds, so that each one and
+# everything built on it is compiled once, by the pass it belongs to.
+#
+# Each pass upgrades its own list by name, in an order that puts a port's
+# dependencies first -- which orders the dependencies within a triplet and
+# nothing else. vcpkg upgrade rebuilds the port it is given and every installed
+# package that depends on it, across triplets, and every cross-built Qt depends
+# on the host one for moc and rcc. So a dependency going out of date on the
+# host, named or not, rebuilds every triplet's Qt whenever its upgrade comes
+# round, and the passes that built their Qt before then have built it twice.
+# pcre2 is named by nobody and was upgraded by the host-tools half of a cross
+# pass; on 2026-11-24 its 10.49#2 -> #3 rebuilt qtbase and qttools for every
+# triplet a second time, after each pass had already built its own against the
+# old pcre2, and under the MSVC environment of whichever pass got there, which
+# is how qtbase:x64-mingw-static came to be configured with cl.exe. A named
+# port that is stale on several triplets does the same: the host copy's
+# upgrade rebuilds every Qt, then each triplet's own upgrade rebuilds its own
+# again.
+#
+# update-hosttools above solved the same problem for the shared tooling, and
+# this is its approach applied to everything else. remove --recurse takes the
+# stale package and its dependents out with no compiler involved, and each
+# triplet's own pass installs its own copies back under its own environment:
+# install --recurse brings a missing dependency in at the current version
+# before what needs it, so everything comes back built once, against the
+# dependencies it is going to keep, and the upgrades in the passes find
+# nothing left to do.
+#
+# Only where the run puts everything back. A removal reaching a package of a
+# triplet the run does not build, or a run narrowed with --packages or
+# --skip-packages, would leave packages deleted that nothing reinstalls -- the
+# 39 packages `--triplets x86-mingw-static --packages sdl3` once took out.
+# Such a package is left installed and reported, and the per-pass upgrades see
+# to it as before. Packages no list wants any longer go with their dependency
+# and do not come back, as they do under update-hosttools.
+#
+# $vcpkg runs vcpkg, and is a parameter only so the tests can stand in for it.
+function remove-stalepackages([string[]]$run_triplets, [alias('tk')][string]$toolkit, [switch]$Narrowed,
+                              [scriptblock]$vcpkg = { invoke-vcpkg @args }) {
+    $label = "$(if ($toolkit) { " ($toolkit)" })"
+
+    # Whole names: x64-windows is not x64-windows-static. Not the host triplet
+    # unless the run names it -- a run of one cross triplet reinstalls only
+    # the host packages that triplet needs.
+    $rebuilt = @($run_triplets | %{ "$_" })
+
+    # A stale package of a triplet outside the run is that triplet's own
+    # run's business.
+    $stale = @(get-stalespecs @(& $vcpkg update 2>&1 | %{ "$_" }) |
+                   ?{ ($_ -replace '^[^:]+:','') -in $rebuilt })
+
+    if (-not $stale) { return }
+
+    "Out of date$label`: $($stale -join ', ')"
+
+    if ($Narrowed) {
+        write-warning ("not removing the out-of-date packages up front$label`: this run is narrowed " +
+                       "with --packages or --skip-packages and would not rebuild what they take with " +
+                       "them. The per-pass upgrades rebuild them as before.")
+        return
+    }
+
+    $removed = @{}
+
+    foreach ($spec in $stale) {
+        if ($removed.contains($spec)) { continue }
+
+        $plan = @(get-removalspecs @(& $vcpkg remove --dry-run --recurse $spec 2>&1 | %{ "$_" }))
+
+        # Already gone, taken out with something removed before it.
+        if (-not $plan) { continue }
+
+        $outside = @($plan | ?{ ($_ -replace '^[^:]+:','') -notin $rebuilt })
+
+        if ($outside) {
+            write-warning ("leaving $spec installed$label`: removing it takes $($outside -join ', ') " +
+                           "with it, which this run does not build. The per-pass upgrades rebuild it as before.")
+            continue
+        }
+
+        "Removing $spec$label and its $($plan.count - 1) dependent(s), for their triplets' passes to rebuild once."
+
+        & $vcpkg remove --recurse $spec | out-host
+
+        if ($lastexitcode -ne 0) {
+            write-warning "vcpkg remove of $spec exited $lastexitcode; the per-pass upgrades will have to deal with it"
+            continue
+        }
+
+        $plan | %{ $removed[$_] = $true }
+    }
+
+    if ($removed.count) {
+        "Removed $($removed.count) package(s)$label; each triplet's pass installs its own back."
+    }
+}
+
 # Keep the logs of a failed build where the next run cannot write over them.
 #
 # vcpkg names its build logs for the port and triplet alone --
@@ -2059,7 +2184,7 @@ set-alias -force gqf     get-qtfeatures
 
 export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-hosttriplet, `
 		              get-depports,get-hostdepports,get-hostports,get-plannedfeatures, `
-		              update-hosttools,get-packagestamps,save-buildlogs, `
+		              update-hosttools,remove-stalepackages,get-packagestamps,save-buildlogs, `
 		              convertfrom-sftplisting,test-publishneeded,get-remotepackages, `
 		              test-wholerun,get-gitlockpath,test-gitlock,get-vcpkgtrees, `
 		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git, `
