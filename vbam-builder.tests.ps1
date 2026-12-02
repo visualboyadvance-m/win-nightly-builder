@@ -1858,6 +1858,36 @@ describe 'test-wholerun' {
         test-wholerun @((get-triplets) | sort-object) | should -be $true
     }
 
+    it 'calls an --android run whole' {
+        # The platform's list plus the Android targets is more than the list,
+        # not less, so it puts back everything a refresh displaces. On Linux
+        # it is the only run that can: $TRIPLETS is one triplet there, a plain
+        # run has no cross triplet for update-hosttools to look at, and when
+        # this answered $false the two conditions a refresh needs could never
+        # both hold.
+        test-wholerun @(@(get-triplets) + @(get-androidtriplets)) | should -be $true
+    }
+
+    it 'ignores the order an --android run names them in' {
+        test-wholerun @(@(@(get-triplets) + @(get-androidtriplets)) | sort-object) |
+            should -be $true
+    }
+
+    it 'does not call the Android triplets on their own whole' {
+        # --triplets with the Android list names a cross set that leaves the
+        # platform's own triplets out, and a refresh displaces those too.
+        test-wholerun @(get-androidtriplets) | should -be $false
+    }
+
+    it 'does not call an --android run narrowed by a triplet whole' {
+        test-wholerun @(@((get-triplets) | select-object -skip 1) + @(get-androidtriplets)) |
+            should -be $false
+    }
+
+    it 'does not call an --android run narrowed by a package whole' {
+        test-wholerun @(@(get-triplets) + @(get-androidtriplets)) @('sdl3') | should -be $false
+    }
+
     it 'does not call a subset whole even when it is all but one' {
         test-wholerun @((get-triplets) | select-object -skip 1) | should -be $false
     }

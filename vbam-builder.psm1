@@ -1661,11 +1661,26 @@ function get-hostports([string[]]$for_triplets, [alias('ht')][string]$host_tripl
 # as the platform's and every narrowed run compares equal to itself and comes
 # out whole, which is the answer that lets a refresh take 39 packages out of a
 # run that is building one.
+#
+# An --android run is whole too, being the platform's list and the Android
+# targets on top of it: it puts back everything a refresh displaces and more.
+# Without that, a stale host tool on Linux could never be refreshed at all.
+# $TRIPLETS there is a single triplet, so a plain run has no cross triplet and
+# update-hosttools returns before it looks, while an --android run has them and
+# was not whole -- the two conditions a refresh needs could not both hold, and
+# dbus, gperf, libmount, zstd and the four vcpkg-* script ports sat out of date
+# on posixsh for weeks, warned about nightly and never refreshed.
 function test-wholerun([string[]]$run_triplets,
                       [string[]]$packages = @(), [string[]]$skip_packages = @()) {
     if ($packages -or $skip_packages) { return $false }
 
-    -not (compare-object @($run_triplets) @($script:TRIPLETS))
+    $run = @($run_triplets)
+
+    foreach ($whole in @($script:TRIPLETS), @(@($script:TRIPLETS) + @($script:ANDROID_TRIPLETS))) {
+        if (-not (compare-object $run @($whole))) { return $true }
+    }
+
+    $false
 }
 
 # -WholeRun says the caller is going to rebuild everything this removal
