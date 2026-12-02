@@ -544,6 +544,60 @@ function get-installedspecs([string[]]$listing) {
     $specs
 }
 
+# What to put a removed package back as: for the port being repaired, the spec
+# the casualty's own triplet asks for, and otherwise exactly what was installed.
+#
+# It matters because a removal crosses triplets. qtbase on the host triplet is
+# a host dependency of every cross target's qtbase, so repairing the host's
+# takes all five Android copies with it -- and putting those back as they were
+# puts the widening back with them, for each target's own repair to remove and
+# rebuild a second time. On 2026-12-01 posixsh built qtbase and qttools twice
+# for arm-neon, arm64, riscv64 and x64 Android, and three times for x86-android:
+# once in its own repair, once when the host's restore brought it back wide,
+# and once more when its repair came round again.
+#
+# The port being repaired and no other. This pass has established that that one
+# is installed wider than its triplet wants, and a list spec is a narrowing of
+# what was found; a different port is one nothing here has looked at, whose
+# planned set may be wider than any list says -- a feature can arrive because
+# something that depends on it asks -- and the pass that owns it will narrow it
+# if it needs narrowing. wxwidgets taken out under curl goes back as it was.
+$list_specs = @{}
+
+function get-restorespec([string]$key, [string]$installed, [string]$port) {
+    $name, $for_triplet = $key -split ':', 2
+
+    if ($name -ne $port) { return $installed }
+
+    if (-not $script:list_specs.contains($for_triplet)) {
+        $map = @{}
+
+        foreach ($listed in @(get-depports $for_triplet) + @(get-hostdepports $for_triplet)) {
+            if (($listed -match '^([^\[]+)\[([^\]]+)\]$') -and
+                (($matches[2] -split ',') -contains 'core')) {
+                $map[$matches[1]] = $listed
+            }
+        }
+
+        $script:list_specs[$for_triplet] = $map
+    }
+
+    $spec = $script:list_specs[$for_triplet][$name]
+
+    if (-not $spec) { return $installed }
+
+    # And only ever as a narrowing. A list spec asking for a feature the package
+    # was not installed with is a list that does not describe this triplet --
+    # the desktop list read for a triplet nobody here builds -- and installing
+    # from it would put back something other than what was taken.
+    $want = @($spec      -replace '^[^\[]+\[','' -replace '\]$','' -split ',')
+    $have = @($installed -replace '^[^\[]+\[','' -replace '\]$','' -split ',')
+
+    if (@($want | ?{ $_ -notin $have })) { return $installed }
+
+    $spec
+}
+
 function repair-corefeatures([alias('t')][string]$triplet, [alias('ht')][string]$host_triplet, [string[]]$wanted,
                                [System.Collections.Generic.List[string]]$unrepaired,
                                [System.Collections.Generic.List[string]]$rebuilt) {
@@ -662,7 +716,7 @@ function repair-corefeatures([alias('t')][string]$triplet, [alias('ht')][string]
 
         foreach ($key in $removed) {
             $t           = ($key -split ':')[1]
-            $restore[$t] = @($restore[$t]) + $before[$key]
+            $restore[$t] = @($restore[$t]) + (get-restorespec $key $before[$key] $name)
         }
 
         $order = @(@($host_triplet, $triplet) + @($restore.keys | sort-object)) |
@@ -1115,10 +1169,20 @@ foreach ($triplet in $build_triplets) {
 #
 # Repairing the lot first costs an extra pass over the units and means every
 # pack set below is weighed against a tree nothing is going to move again.
+#
+# The host triplet's unit first within each toolkit, for the reason
+# resolve-triplets builds it first: its repair is the one that reaches the
+# other triplets. Repaired in the middle of the alphabet, as x64-linux was, it
+# removes and puts back Qt for every Android target -- undoing repairs the
+# targets ahead of it had just done and leaving the ones behind it still to do
+# theirs. Ahead of them all, with get-restorespec narrowing what it puts back,
+# each target's own repair finds nothing left to fix.
 $unrepaired = [System.Collections.Generic.List[string]]::new()
 $rebuilt    = [System.Collections.Generic.List[string]]::new()
 
-foreach ($unit in @($pack_units.values | sort-object Toolkit, Triplet)) {
+$host_first = @{ Expression = { "$($_.Triplet)" -ne $host_t } }
+
+foreach ($unit in @($pack_units.values | sort-object Toolkit, $host_first, Triplet)) {
     enter-buildenv $unit.Triplet $unit.Toolkit
 
     $before_count = $unrepaired.Count

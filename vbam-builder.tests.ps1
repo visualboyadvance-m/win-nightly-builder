@@ -2188,8 +2188,9 @@ describe 'repair-corefeatures' {
         $ast   = [System.Management.Automation.Language.Parser]::ParseFile(
                      $daily, [ref]$null, [ref]$null)
 
-        # repair-corefeatures calls get-installedspecs, so both come over.
-        foreach ($name in 'get-installedspecs', 'repair-corefeatures') {
+        # repair-corefeatures calls get-installedspecs and get-restorespec,
+        # so all three come over.
+        foreach ($name in 'get-installedspecs', 'get-restorespec', 'repair-corefeatures') {
             $fn = $ast.FindAll({
                       param($n)
                       $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -2249,6 +2250,9 @@ describe 'repair-corefeatures' {
             $script:rc            = $rc
             $script:planned       = $(if ($PSBoundParameters.ContainsKey('planned')) { $planned }
                                       else { @{ 'curl' = @('core','openssl'); 'wxwidgets' = @('core') } })
+            # get-restorespec caches each triplet's list specs; a test starts
+            # with nothing cached.
+            $script:list_specs    = @{}
             $script:bad      = [System.Collections.Generic.List[string]]::new()
             $script:repaired = [System.Collections.Generic.List[string]]::new()
 
@@ -2266,6 +2270,7 @@ describe 'repair-corefeatures' {
             $script:calls         = @()
             $script:rc            = 0
             $script:planned       = $planned
+            $script:list_specs    = @{}
             $script:bad      = [System.Collections.Generic.List[string]]::new()
             $script:repaired = [System.Collections.Generic.List[string]]::new()
 
@@ -2495,6 +2500,78 @@ describe 'repair-corefeatures' {
         install_triplets    | should -be @('x64-windows', 'x86-mingw-static')
         @($script:repaired) | should -be @('curl:x86-mingw-static', 'qtbase:x64-windows')
         $script:bad         | should -benullorempty
+    }
+
+    it 'puts the same port on another triplet back at its list spec' {
+        # The restore is the other half of the widening. A removal crossing
+        # triplets used to put each casualty back exactly as it was found,
+        # widening included, leaving that triplet's own repair to remove and
+        # rebuild it a second time -- posixsh built Qt twice for four Android
+        # triplets and three times for x86-android on 2026-12-01 that way.
+        #
+        # The list's spec is what that triplet's build pass asked for and what
+        # its own repair would reinstall, so putting it back at that leaves
+        # the repair nothing to do. The host triplet is installed first, hence
+        # the order.
+        enforce @('curl:x86-mingw-static   8.23.0   a library',
+                  'curl[openssl]:x86-mingw-static   a feature',
+                  'curl[ssl]:x86-mingw-static   a feature',
+                  'curl:x64-windows   8.23.0   a library',
+                  'curl[openssl]:x64-windows   a feature',
+                  'curl[ssl]:x64-windows   a feature') `
+            -after @() `
+            -final @('curl:x86-mingw-static   8.23.0   a library',
+                     'curl[openssl]:x86-mingw-static   a feature',
+                     'curl:x64-windows   8.23.0   a library',
+                     'curl[openssl]:x64-windows   a feature')
+
+        install_specs    | should -be @('curl[core,openssl]', 'curl[core,openssl]')
+        install_triplets | should -be @('x64-windows', 'x86-mingw-static')
+    }
+
+    it 'leaves a port other than the one being repaired as it was' {
+        # wxwidgets came out under curl. Nothing here has measured it against
+        # anything, and its planned set can be wider than the list says, so the
+        # pass that owns it is the one to narrow it.
+        enforce (listing_with_dependent @('openssl','ssl','sspi')) `
+            -after @() -final (listing_with_dependent @('openssl'))
+
+        install_specs | should -be @('curl[core,openssl]', 'wxwidgets[core,sound]')
+    }
+
+    it 'leaves a port no list names at what was installed' {
+        # qtbase is on no list the stub hands out, so there is no spec to
+        # narrow to and the installed one is the only truth about it.
+        enforce @('curl:x86-mingw-static   8.23.0   a library',
+                  'curl[openssl]:x86-mingw-static   a feature',
+                  'curl[ssl]:x86-mingw-static   a feature',
+                  'qtbase:x64-windows   6.11.3   Qt',
+                  'qtbase[network]:x64-windows   a feature') `
+            -after @() `
+            -final @('curl:x86-mingw-static   8.23.0   a library',
+                     'curl[openssl]:x86-mingw-static   a feature',
+                     'qtbase:x64-windows   6.11.3   Qt',
+                     'qtbase[network]:x64-windows   a feature')
+
+        install_specs | should -be @('qtbase[core,network]', 'curl[core,openssl]')
+    }
+
+    it 'narrows only, never asks for a feature that was not installed' {
+        # The list spec is read for whatever triplet the removal landed in,
+        # and a triplet nobody here builds gets the desktop list by default.
+        # curl[core,openssl] over a package installed as curl[core] would have
+        # the restore build something other than what it took.
+        enforce @('curl:x86-mingw-static   8.23.0   a library',
+                  'curl[openssl]:x86-mingw-static   a feature',
+                  'curl[ssl]:x86-mingw-static   a feature',
+                  'curl:x64-windows   8.23.0   a library') `
+            -after @() `
+            -final @('curl:x86-mingw-static   8.23.0   a library',
+                     'curl[openssl]:x86-mingw-static   a feature',
+                     'curl:x64-windows   8.23.0   a library')
+
+        install_specs    | should -be @('curl[core]', 'curl[core,openssl]')
+        install_triplets | should -be @('x64-windows', 'x86-mingw-static')
     }
 
     it 'asks for nothing but the port when the remove took nothing with it' {
