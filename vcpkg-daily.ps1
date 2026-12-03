@@ -823,6 +823,31 @@ function add-packunit([alias('t')][string]$triplet, [alias('tk')][string]$toolki
     $unit.Packages = @(@($unit.Packages) + @($packages) | select-object -unique)
 }
 
+# What the run installs, per toolkit tree: every install below records the
+# triplet, host triplet and specs it hands vcpkg, and the closure of those is
+# what the tree should hold once the run is through. See remove-orphanpackages.
+#
+# Recorded where the installs happen rather than worked out again from the
+# lists, so the two cannot disagree: whatever decides what a pass installs --
+# the Android host halves, a cross target's host deps, the toolkit -- decides
+# what is wanted by the same stroke.
+$wanted_roots = [ordered]@{}
+
+function add-wantedroot([alias('t')][string]$triplet, [alias('ht')][string]$host_triplet,
+                        [alias('tk')][string]$toolkit, [string[]]$specs) {
+    if (-not $specs) { return }
+
+    if (-not $script:wanted_roots.contains("$toolkit")) {
+        $script:wanted_roots["$toolkit"] = [System.Collections.Generic.List[object]]::new()
+    }
+
+    $script:wanted_roots["$toolkit"].Add([PSCustomObject]@{
+        Triplet = $triplet
+        Host    = $host_triplet
+        Specs   = @($specs)
+    })
+}
+
 # Held for as long as this run is building, so update-repos leaves the ports
 # tree alone while it does.
 #
@@ -901,6 +926,8 @@ foreach ($triplet in $build_triplets) {
 
         $build_ports      = $build_ports + $android_host
         $build_port_names = @($build_ports -replace '\[[^\]]+\]','')
+
+        add-wantedroot "$triplet" $host_t $tk $build_ports
 
         # Some of what that added is built and packaged but not upgraded by
         # name; see above. Only what it added -- a port the triplet's own list
@@ -1127,6 +1154,8 @@ foreach ($triplet in $build_triplets) {
             if ($host_ports) {
                 "Building host deps for $target_host_t$(if ($tk) { " ($tk)" }) (cross target: $triplet): $($host_ports -join ', ')"
 
+                add-wantedroot $target_host_t $host_t $tk $host_ports
+
                 enter-buildenv $target_host_t $tk
 
                 # Interleaved for the reason the target ports above are.
@@ -1200,6 +1229,85 @@ foreach ($unit in @($pack_units.values | sort-object Toolkit, $host_first, Tripl
 # reaches triplets nobody asked it to and this is the only place that says so.
 if ($rebuilt.Count) {
     "Repaired and rebuilt: $(@($rebuilt | sort-object -unique) -join ', ')"
+}
+
+# Then out with whatever nothing depends on any more, here and on the server.
+#
+# After the repairs, for the reason the packing waits for them: this weighs the
+# tree against what the run wants, and the repairs are the last thing to move
+# it. Before the packing, so nothing removed is packed.
+#
+# What a tree wants is vcpkg's own dependency graph over what the run installed
+# into it -- depend-info on each install add-wantedroot recorded, every node it
+# reaches, on the triplet it reaches it on. A package of one of those triplets
+# that the graph does not reach is one nothing asks for: the port left the lists,
+# or the port that brought it in stopped needing it.
+#
+# A whole run only. A run narrowed by --triplets, --packages or --skip-packages
+# installs part of what the tree is for, and the rest would all look unwanted.
+#
+# For the triplets the run installed into and no others: those are the ones
+# whose every install it has seen. The plain run and the --android run on one
+# builder agree about the host triplet -- each host triplet takes the Android
+# host halves either way, through get-androidhostports -- so neither removes
+# what the other is about to put back.
+#
+# A graph vcpkg cannot work out for any one install leaves that toolkit's tree
+# alone: a wanted set with a hole in it would remove what is in the hole.
+#
+# Per toolkit, which on Windows is per tree.
+$orphan_scopes = [ordered]@{}
+
+if ($whole_run) {
+    foreach ($tk in @($wanted_roots.keys)) {
+        $roots    = @($wanted_roots[$tk])
+        $wanted   = @{}
+        $complete = $true
+
+        foreach ($root in $roots) {
+            enter-buildenv $root.Triplet $tk
+
+            $lines = @(invoke-vcpkg depend-info @($root.Specs) --triplet $root.Triplet --host-triplet $root.Host `
+                           --format=list 2>&1 | %{ "$_" })
+
+            if ($lastexitcode -ne 0) {
+                write-warning ("could not read the dependency graph of the $($root.Triplet) install" +
+                               "$(if ($tk) { " ($tk)" }), so nothing is removed from that tree: " +
+                               (($lines | select-object -last 5) -join "`n"))
+                $complete = $false
+                break
+            }
+
+            get-dependspecs $lines $root.Triplet $root.Host | %{ $wanted[$_] = $true }
+        }
+
+        if (-not $complete) { continue }
+
+        $scope_triplets = @($roots | %{ $_.Triplet; $_.Host } | ?{ $_ } | select-object -unique)
+
+        remove-orphanpackages $wanted $scope_triplets $tk
+
+        # What is installed now, read the way remove-orphanpackages reads it.
+        # The enter-buildenv above left VCPKG_ROOT on this toolkit's tree.
+        $installed = @{}
+
+        invoke-vcpkg list 2>&1 | %{
+            if ("$_" -match '^([^\s:\[\]]+)(?:\[[^\]]*\])?:(\S+)\s') { $installed["$($matches[1]):$($matches[2])"] = $true }
+        }
+
+        # What the server keeps for these triplets: what the run wants, and
+        # whatever is still installed -- a package remove-orphanpackages left
+        # in place because a wanted one is built against it stays published
+        # with it.
+        $keep = @{}
+        @($wanted.keys) + @($installed.keys) | %{ $keep[$_] = $true }
+
+        $orphan_scopes[$tk] = [PSCustomObject]@{ Triplets = $scope_triplets; Keep = $keep }
+
+        foreach ($unit in @($pack_units.values | ?{ ("$($_.Toolkit)" -eq "$tk") -and ("$($_.Triplet)" -in $scope_triplets) })) {
+            $unit.Packages = @($unit.Packages | ?{ $installed.contains("${_}:$($unit.Triplet)") })
+        }
+    }
 }
 
 # One packing pass, now that every build is done.
@@ -1498,6 +1606,63 @@ foreach ($unit in @($pack_units.values | sort-object Toolkit, Triplet)) {
     } | receive-job -wait -autoremovejob
 }
 
+# Server directories whose packages could not all be deleted.
+$cleanup_failures = @()
+
+# The server copies of what the run no longer wants.
+#
+# Deleted from what the server holds rather than from what was just removed
+# here: a package that left this tree in some earlier run, by hand or by a
+# removal of a dependency, stayed published all the same, and that is how the
+# directories came to hold 58 packages no builder wanted. Asking each directory
+# finds those too.
+#
+# One sftp session a directory, and plain rm rather than the upload's -rm: each
+# name was in the listing moments ago, so one that will not go is worth the
+# session stopping and the run saying so. The next run tries again.
+foreach ($tk in @($orphan_scopes.keys)) {
+    $scope = $orphan_scopes[$tk]
+
+    foreach ($t in $scope.Triplets) {
+        $remote_dir = "vcpkg/$(if ($tk) { "$t/$tk" } else { $t })"
+        $remote     = get-remotepackages $remote_dir
+
+        if (-not $remote.count) { continue }
+
+        $keep = @($scope.Keep.keys | ?{ ($_ -split ':', 2)[1] -eq $t } | %{ ($_ -split ':', 2)[0] })
+
+        $orphans = @(get-remoteorphans @($remote.keys) $keep $remote_dir)
+
+        if (-not $orphans) { continue }
+
+        # LF and forward slashes, for the reasons the upload batch above gives.
+        $batch = new-temporaryfile
+
+        [io.file]::WriteAllText($batch.FullName,
+            ((@($orphans | %{ "rm $remote_dir/${_}_*" }) -join "`n") + "`n"))
+
+        # In its own scope for the erroractionpreference, as get-remotepackages
+        # is: sftp says hello on stderr.
+        $sftp_out = & {
+            $erroractionpreference = 'continue'
+
+            sftp -b $batch.FullName sftpuser@nightly.visualboyadvance-m.org:nightly.visualboyadvance-m.org/ 2>&1 | out-string
+        }
+        $sftp_code = $LASTEXITCODE
+
+        remove-item $batch
+
+        if ($sftp_code -ne 0) {
+            $cleanup_failures += $remote_dir
+            write-warning ("sftp exited $sftp_code deleting from $remote_dir what nothing depends on " +
+                           "($($orphans -join ', ')); some may still be there:`n$($sftp_out.trim())")
+        }
+        else {
+            "Deleted $($orphans.count) package(s) nothing depends on from ${remote_dir}: $($orphans -join ', ')"
+        }
+    }
+}
+
 popd
 
 ri -r -fo $stage_dir
@@ -1516,6 +1681,10 @@ if ($upload_failures.count) {
     "WARNING: failed to upload: $((@($upload_failures) | sort-object -unique) -join ', ')"
 }
 
+if ($cleanup_failures) {
+    "WARNING: failed to delete what nothing depends on from: $($cleanup_failures -join ', ')"
+}
+
 if ($unchanged_count) {
     "INFO: $unchanged_count package(s) this run did not rebuild were left published as they are; -f repacks and reuploads everything."
 }
@@ -1526,10 +1695,11 @@ if ($unchanged_count) {
 # command in a `;` chain actually read. The run gets this far either way --
 # stopping at the first failed port would cost every triplet behind it -- so
 # the failures are counted here rather than thrown when they happen.
-if ($build_failures -or $pack_failures.count -or $upload_failures.count) {
+if ($build_failures -or $pack_failures.count -or $upload_failures.count -or $cleanup_failures) {
     write-error ("vcpkg upgrade failed: $((@($build_failures) | sort-object -unique).count) build, " +
                  "$((@($pack_failures) | sort-object -unique).count) packaging, " +
-                 "$((@($upload_failures) | sort-object -unique).count) upload; see the WARNING lines above")
+                 "$((@($upload_failures) | sort-object -unique).count) upload, " +
+                 "$(@($cleanup_failures).count) server cleanup; see the WARNING lines above")
 
     exit 1
 }

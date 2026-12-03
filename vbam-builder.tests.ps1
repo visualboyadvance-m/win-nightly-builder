@@ -2950,6 +2950,205 @@ describe 'get-dependgraph' {
     }
 }
 
+describe 'get-dependspecs' {
+    beforeall {
+        function script:dependspecs([string[]]$lines, [string]$t, [string]$ht) {
+            & $script:vbam { param($l, $t, $ht) get-dependspecs $l $t $ht } $lines $t $ht
+        }
+    }
+
+    it 'keeps each node on the triplet depend-info reached it on' {
+        # depend-info for arm64-android hosted on x64-linux, as posixsh prints it.
+        $out = @(
+            'vcpkg-cmake:host: '
+            'zlib:host: vcpkg-cmake:host, vcpkg-cmake-config:host'
+            'pcre2[platform-default-features, jit]:host: vcpkg-cmake:host, vcpkg-cmake-config:host'
+            'zlib: vcpkg-cmake:host, vcpkg-cmake-config:host'
+            'qtbase[gui, pcre2]: pcre2, qtbase:host, zlib'
+        )
+
+        @(dependspecs $out 'arm64-android' 'x64-linux' | sort-object) | should -be @(
+            'pcre2:arm64-android', 'pcre2:x64-linux', 'qtbase:arm64-android', 'qtbase:x64-linux',
+            'vcpkg-cmake-config:x64-linux', 'vcpkg-cmake:x64-linux', 'zlib:arm64-android', 'zlib:x64-linux'
+        )
+    }
+
+    it 'takes host and target as one triplet when they are the same' {
+        @(dependspecs @('libpng: zlib, vcpkg-cmake:host') 'x64-osx' 'x64-osx' | sort-object) |
+            should -be @('libpng:x64-osx', 'vcpkg-cmake:x64-osx', 'zlib:x64-osx')
+    }
+
+    it 'does not read a warning vcpkg wrote among the graph lines as a node' {
+        # From macmini-intel on 2026-12-02: the prototype of this took
+        # "warning" for a port, and the rest of the sentence for its
+        # dependencies.
+        $out = @(
+            "warning: vcpkg-tool-meson is only supported on 'native', which does not match arm64-osx. This usually means that there are known build failures, or runtime problems, when building other platforms. Proceeding anyway due to ``--allow-unsupported``."
+            'zlib: vcpkg-cmake:host'
+        )
+
+        @(dependspecs $out 'arm64-osx' 'x64-osx' | sort-object) | should -be @('vcpkg-cmake:x64-osx', 'zlib:arm64-osx')
+    }
+}
+
+describe 'remove-orphanpackages' {
+    beforeall {
+        # A stand-in vcpkg knowing what is installed and what each removal
+        # takes with it. It answers list, remove --dry-run from what is still
+        # installed, and records the real removals.
+        function script:orphan_vcpkg([string[]]$installed, [hashtable]$dependents = @{}) {
+            $state = @{ installed = [system.collections.generic.list[string]]$installed; removed = @() }
+
+            $vcpkg = {
+                $global:LASTEXITCODE = 0
+
+                if ($args[0] -eq 'list') {
+                    foreach ($spec in $state.installed) {
+                        $spec_parts = $spec -split ':', 2
+                        "${spec}                              1.0#1      A port."
+                        # The feature lines list prints beside the package.
+                        "$($spec_parts[0])[core]:$($spec_parts[1])                                       A port."
+                    }
+                    return
+                }
+
+                $spec = $args[-1]
+
+                if ($spec -notin $state.installed) {
+                    'The following packages are not installed:'
+                    "    $spec"
+                    return
+                }
+
+                $plan = @($spec) + @($dependents[$spec] | ?{ $_ -in $state.installed })
+
+                if ($args -contains '--dry-run') {
+                    'The following packages will be removed:'
+                    "    $spec"
+                    $plan | select -skip 1 | %{ "  * $_" }
+                    return
+                }
+
+                $state.removed += $spec
+                $plan | %{ [void]$state.installed.remove($_) }
+            }.GetNewClosure()
+
+            @{ vcpkg = $vcpkg; state = $state }
+        }
+
+        function script:run_orphans($fake, [string[]]$wanted, [string[]]$triplets) {
+            $w = @{}
+            $wanted | %{ $w[$_] = $true }
+
+            & $script:vbam {
+                param($w, $t, $v)
+                remove-orphanpackages $w $t '' -vcpkg $v
+            } $w $triplets $fake.vcpkg 3>&1 | out-string
+        }
+    }
+
+    it 'removes what the graph no longer reaches' {
+        # The sdl2 left on x64-linux after faudio moved to SDL3.
+        $fake = orphan_vcpkg @('sdl2:x64-linux', 'sdl3:x64-linux', 'faudio:x64-linux')
+
+        $out = run_orphans $fake @('sdl3:x64-linux', 'faudio:x64-linux') @('x64-linux')
+
+        $fake.state.removed   | should -be @('sdl2:x64-linux')
+        $fake.state.installed | should -be @('sdl3:x64-linux', 'faudio:x64-linux')
+        $out | should -match 'Removed 1 package\(s\) nothing depends on: sdl2:x64-linux'
+    }
+
+    it 'takes along what only an orphan needed' {
+        # lz4 was libpq's, and libpq nobody's: removing lz4 takes libpq,
+        # and libpq is not removed a second time.
+        $fake = orphan_vcpkg @('lz4:x64-osx', 'libpq:x64-osx', 'zlib:x64-osx') `
+            @{ 'lz4:x64-osx' = @('libpq:x64-osx') }
+
+        run_orphans $fake @('zlib:x64-osx') @('x64-osx') | out-null
+
+        $fake.state.removed   | should -be @('lz4:x64-osx')
+        $fake.state.installed | should -be @('zlib:x64-osx')
+    }
+
+    it 'reaches across triplets when the whole removal is unwanted' {
+        # icu:x64-osx is the host copy the arm64-osx one was cross-built with.
+        $fake = orphan_vcpkg @('icu:x64-osx', 'icu:arm64-osx') @{ 'icu:x64-osx' = @('icu:arm64-osx') }
+
+        run_orphans $fake @() @('x64-osx', 'arm64-osx') | out-null
+
+        $fake.state.installed | should -be @()
+    }
+
+    it 'leaves an orphan installed when a wanted package is built against it' {
+        # qtbase built with a feature the lists dropped still links libpq.
+        $fake = orphan_vcpkg @('libpq:x64-linux', 'qtbase:x64-linux') @{ 'libpq:x64-linux' = @('qtbase:x64-linux') }
+
+        $out = run_orphans $fake @('qtbase:x64-linux') @('x64-linux')
+
+        $fake.state.removed | should -be @()
+        $out | should -match 'leaving libpq:x64-linux installed: removing it takes qtbase:x64-linux'
+    }
+
+    it 'leaves an orphan installed when its removal reaches a triplet the run does not cover' {
+        $fake = orphan_vcpkg @('icu:x64-osx', 'icu:arm64-android') @{ 'icu:x64-osx' = @('icu:arm64-android') }
+
+        $out = run_orphans $fake @() @('x64-osx')
+
+        $fake.state.removed | should -be @()
+        $out | should -match 'leaving icu:x64-osx installed'
+    }
+
+    it 'leaves the packages of triplets outside the run alone' {
+        # The Android packages on a builder whose run does not build them.
+        $fake = orphan_vcpkg @('cairo:arm64-android', 'zlib:x64-osx')
+
+        run_orphans $fake @('zlib:x64-osx') @('x64-osx') | should -be ''
+        $fake.state.removed | should -be @()
+    }
+
+    it 'tells x64-windows from x64-windows-static' {
+        $fake = orphan_vcpkg @('zlib:x64-windows', 'zlib:x64-windows-static')
+
+        run_orphans $fake @('zlib:x64-windows-static') @('x64-windows-static') | should -be ''
+        $fake.state.removed | should -be @()
+    }
+
+    it 'does nothing when everything installed is wanted' {
+        $fake = orphan_vcpkg @('zlib:x64-linux')
+
+        run_orphans $fake @('zlib:x64-linux', 'sdl3:x64-linux') @('x64-linux') | should -be ''
+        $fake.state.removed | should -be @()
+    }
+}
+
+describe 'get-remoteorphans' {
+    beforeall {
+        function script:remote_orphans([string[]]$remote, [string[]]$keep) {
+            & $script:vbam { param($r, $k) get-remoteorphans $r $k 'vcpkg/x64-linux' } $remote $keep 3>&1
+        }
+    }
+
+    it 'names what the directory holds that the run does not keep' {
+        remote_orphans @('sdl2', 'sdl3', 'zlib', 'faudio', 'icu') @('sdl3', 'zlib', 'faudio') |
+            should -be @('icu', 'sdl2')
+    }
+
+    it 'names nothing when everything is kept' {
+        remote_orphans @('sdl3', 'zlib') @('sdl3', 'zlib', 'faudio') | should -be $null
+    }
+
+    it 'deletes nothing when more than half the directory would go' {
+        $out = @(remote_orphans @('a', 'b', 'c', 'd', 'e') @('a', 'b'))
+
+        $out.count | should -be 1
+        "$($out[0])" | should -match 'not deleting 3 of the 5 package\(s\) in vcpkg/x64-linux'
+    }
+
+    it 'deletes nothing when the run keeps nothing at all' {
+        "$(remote_orphans @('a') @())" | should -match 'not deleting 1 of the 1'
+    }
+}
+
 # Runs the command line a task would run, under the Windows PowerShell the
 # tasks use, with each test script in place of the real one.
 describe 'get-taskaction' {

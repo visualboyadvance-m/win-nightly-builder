@@ -1855,6 +1855,142 @@ function get-dependents([hashtable]$graph, [string[]]$roots) {
     @($found.keys | sort-object)
 }
 
+# Every package in a `vcpkg depend-info --format=list` closure, as
+# "<port>:<triplet>": the same lines get-dependgraph reads, with the triplets
+# kept rather than folded away.
+#
+# get-dependgraph folds them because the question it answers -- what has to be
+# rebuilt when a port moves -- crosses triplets. Whether a package is still
+# wanted does not: cairo:x64-linux is gtk3's and cairo:arm64-android was nobody's,
+# and a graph with the triplets folded would have kept both. depend-info writes
+# a node on the host as "<port>:host" and one on the target bare, so each maps
+# back to the triplet it was asked about.
+#
+# Only lines that read as a graph line in full: vcpkg's warnings come through
+# 2>&1 as "warning: vcpkg-tool-meson is only supported on 'native', ...", which
+# the shape alone takes for a node called "warning". Every dependency has to be
+# a port name for the line to count.
+function get-dependspecs([string[]]$lines, [alias('t')][string]$triplet, [alias('ht')][string]$host_triplet) {
+    $name_re = '[a-z0-9]+(?:-[a-z0-9]+)*'
+    $specs   = [ordered]@{}
+
+    foreach ($line in $lines) {
+        if ("$line" -notmatch "^($name_re)(?:\[[^\]]*\])?(:host)?:(?:\s+(.*))?$") { continue }
+
+        $node = "$($matches[1])$($matches[2])"
+        $deps = @(("$($matches[3])" -replace '\[[^\]]*\]','') -split ',' | %{ $_.trim() } | ?{ $_ })
+
+        if (@($deps | ?{ $_ -notmatch "^$name_re(:host)?$" })) { continue }
+
+        foreach ($n in @($node) + $deps) {
+            $spec = if ($n -match '^(.+):host$') { "$($matches[1]):$host_triplet" } else { "${n}:$triplet" }
+
+            $specs[$spec] = $true
+        }
+    }
+
+    @($specs.keys)
+}
+
+# Installed packages nothing depends on any more, taken out.
+#
+# A port leaves the graph when the emulator stops asking for it or a port that
+# brought it in stops needing it -- faudio moving from SDL2 to SDL3, Qt losing
+# its SQL drivers -- and nothing ever removed what it left behind. vcpkg upgrade
+# kept those packages current, the packing pass kept publishing them, and a
+# consumer restoring a triplet downloaded them for nothing: on 2026-12-02 the
+# server held 58 packages no builder wanted, icu, libpq, sqlite3 and an sdl2
+# among them, some untouched since August.
+#
+# $wanted is every "<port>:<triplet>" the run's installs reach, from
+# get-dependspecs over each of them. An installed package for one of $triplets
+# that is not in it goes, with whatever --recurse takes along -- but only when
+# all of that is unwanted too. A wanted package can still be built against an
+# unwanted one, one built with a feature the lists have since dropped, and
+# removing the dependency would take it out with nothing to put it back; that
+# is left installed and reported, for the repair of feature sets to deal with.
+#
+# A package of a triplet not in $triplets is some other run's business: the
+# Android packages on a builder whose run does not build them, say. The run
+# knows nothing of what those want.
+#
+# $vcpkg runs vcpkg, and is a parameter only so the tests can stand in for it.
+function remove-orphanpackages([hashtable]$wanted, [string[]]$triplets, [alias('tk')][string]$toolkit,
+                               [scriptblock]$vcpkg = { invoke-vcpkg @args }) {
+    $label = "$(if ($toolkit) { " ($toolkit)" })"
+
+    $is_orphan = {
+        param($spec)
+        (($spec -split ':', 2)[1] -in $triplets) -and (-not $wanted.contains($spec))
+    }.GetNewClosure()
+
+    # "curl[core,openssl]:x64-linux  8.23.0  ...": one line per feature as well
+    # as the package, so the same spec comes up more than once.
+    $installed = @(& $vcpkg list 2>&1 | %{
+        if ("$_" -match '^([^\s:\[\]]+)(?:\[[^\]]*\])?:(\S+)\s') { "$($matches[1]):$($matches[2])" }
+    } | select-object -unique)
+
+    $orphans = @($installed | ?{ & $is_orphan $_ })
+
+    if (-not $orphans) { return }
+
+    "No longer depended on$label`: $($orphans -join ', ')"
+
+    $removed = @{}
+
+    foreach ($spec in $orphans) {
+        if ($removed.contains($spec)) { continue }
+
+        $plan = @(get-removalspecs @(& $vcpkg remove --dry-run --recurse $spec 2>&1 | %{ "$_" }))
+
+        if (-not $plan) { continue }
+
+        $kept = @($plan | ?{ -not (& $is_orphan $_) })
+
+        if ($kept) {
+            write-warning ("leaving $spec installed$label`: removing it takes $($kept -join ', ') " +
+                           "with it, which the run still wants.")
+            continue
+        }
+
+        & $vcpkg remove --recurse $spec | out-host
+
+        if ($lastexitcode -ne 0) {
+            write-warning "vcpkg remove of $spec exited $lastexitcode; it stays installed and published"
+            continue
+        }
+
+        $plan | %{ $removed[$_] = $true }
+    }
+
+    if ($removed.count) {
+        "Removed $($removed.count) package(s) nothing depends on$label`: $(@($removed.keys | sort-object) -join ', ')"
+    }
+}
+
+# Of the packages a server directory holds, the ones to delete: those $keep does
+# not name. $keep is what the directory's triplet wants, together with whatever
+# is still installed for it -- a package left installed because a wanted one is
+# built against it has to stay published beside that one, or a consumer restoring
+# the wanted package finds a dependency missing and prunes it.
+#
+# A directory losing more than $max_share of what it holds is not something a
+# port leaving the graph does; it is a wanted set that came out wrong, and acting
+# on it would empty the directory. Say so and delete nothing.
+function get-remoteorphans([string[]]$remote, [string[]]$keep, [string]$label = '', [double]$max_share = 0.5) {
+    $orphans = @($remote | ?{ $_ -notin $keep } | sort-object)
+
+    if (-not $orphans) { return }
+
+    if ((-not $keep) -or ($orphans.count -gt $max_share * @($remote).count)) {
+        write-warning ("not deleting $($orphans.count) of the $(@($remote).count) package(s) in $label`: " +
+                       "that many looks like a mistake in what the run wants rather than ports leaving it.")
+        return
+    }
+
+    $orphans
+}
+
 # Out-of-date packages taken out before any pass builds, so that each one and
 # everything built on it is compiled once, by the pass it belongs to.
 #
@@ -2276,6 +2412,7 @@ set-alias -force gqf     get-qtfeatures
 export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-hosttriplet, `
 		              get-depports,get-hostdepports,get-hostports,get-plannedfeatures, `
 		              update-hosttools,remove-stalepackages,get-dependgraph,get-dependents, `
+		              get-dependspecs,remove-orphanpackages,get-remoteorphans, `
 		              get-packagestamps,save-buildlogs, `
 		              convertfrom-sftplisting,test-publishneeded,get-remotepackages, `
 		              test-wholerun,get-gitlockpath,test-gitlock,get-vcpkgtrees, `
