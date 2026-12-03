@@ -228,7 +228,7 @@ foreach ($item in $plan) {
 	# ANDROID_NDK_HOME come from the environment; the project derives
 	# ANDROID_ABI and the API level from the triplet.
 	& cmake .. -DVCPKG_TARGET_TRIPLET="$triplet" -DCMAKE_BUILD_TYPE=Release -DUPSTREAM_RELEASE=TRUE `
-		   -DTRANSLATIONS_ONLY="$translations_only_str" -DBUILD_TESTING=FALSE `
+		   -DTRANSLATIONS_ONLY="$translations_only_str" -DBUILD_TESTING=FALSE -DNIGHTLY_BUILD=TRUE `
 		   -G Ninja
     }
     else {
@@ -246,7 +246,7 @@ foreach ($item in $plan) {
 	}
 
 	& cmake .. -DVCPKG_TARGET_TRIPLET="$triplet" -DCMAKE_BUILD_TYPE=Release -DUPSTREAM_RELEASE=TRUE `
-		   -DTRANSLATIONS_ONLY="$translations_only_str" -DBUILD_TESTING=FALSE `
+		   -DTRANSLATIONS_ONLY="$translations_only_str" -DBUILD_TESTING=FALSE -DNIGHTLY_BUILD=TRUE `
 		   -DCMAKE_C_COMPILER="$c_compiler" -DCMAKE_CXX_COMPILER="$cxx_compiler" `
 		   -G Ninja
     }
