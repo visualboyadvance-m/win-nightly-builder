@@ -1180,7 +1180,18 @@ describe 'get-depports' {
         }
     }
 
-    it 'gives every triplet an OpenSSL-only curl' {
+    # The triplets whose updater downloads through libcurl: XP's, Android's
+    # and Linux's. The other Windows triplets and macOS use wxWebRequest or
+    # the OS. Named outright rather than taken from get-triplets, which only
+    # holds the running host's. In a beforeall, so the tests see them.
+    beforeall {
+        $script:curl_triplets   = @('x86-mingw-static', 'x64-linux', 'arm64-linux', 'arm64-android', 'x64-android')
+        $script:nocurl_triplets = @('x64-mingw-static', 'x64-windows', 'x64-windows-static', 'x86-windows',
+                                    'x86-windows-static', 'arm64-windows', 'arm64-windows-static',
+                                    'x64-osx', 'arm64-osx')
+    }
+
+    it 'gives the curl triplets an OpenSSL-only curl' {
         # [core,openssl], not [openssl]: a feature is added to the port's
         # defaults rather than put in their place, and curl's default feature
         # is ssl, which resolves to sspi -- schannel -- on Windows. So
@@ -1188,21 +1199,29 @@ describe 'get-depports' {
         # pick between them. core turns the defaults off.
         #
         # OpenSSL suits the XP triplet in particular, whose schannel stops at
-        # TLS 1.0 and SHA-1 chains: OpenSSL brings its own TLS and its own
-        # trust store and asks the system for neither.
-        foreach ($t in @(get-triplets) + @(get-androidtriplets)) {
+        # TLS 1.0 and SHA-1 chains: OpenSSL brings its own TLS, and wxSparkle
+        # gives it the CA certificates it embeds.
+        foreach ($t in $script:curl_triplets) {
             @(get-depports $t | ?{ $_ -like 'curl*' }) |
                 should -be @('curl[core,openssl]')
         }
     }
 
-    it 'gives every triplet a curl and an expat' {
-        # The emulator names curl and expat for every target: curl is the
-        # updater's transport and expat parses the appcast. openssl comes in
-        # under curl[core,openssl] and is packaged with everything else
-        # installed, so it needs no name of its own.
-        foreach ($t in @(get-triplets) + @(get-androidtriplets)) {
-            port_names (get-depports $t) | should -contain 'curl'
+    it 'gives the other Windows triplets and macOS no curl' {
+        # wxSparkle downloads through wxWebRequest or WinHTTP/NSURLSession
+        # there, and the emulator stops asking for curl. The orphan pass takes
+        # it, and the openssl under it, out of the trees and off the server.
+        foreach ($t in $script:nocurl_triplets) {
+            port_names (get-depports $t) | should -not -contain 'curl'
+        }
+    }
+
+    it 'gives every triplet an expat' {
+        # expat parses the appcast, which every target's updater reads.
+        # openssl comes in under curl[core,openssl] where there is a curl and
+        # is packaged with everything else installed, so it needs no name of
+        # its own.
+        foreach ($t in @(get-triplets) + @(get-androidtriplets) + $script:nocurl_triplets) {
             port_names (get-depports $t) | should -contain 'expat'
         }
     }
@@ -1213,6 +1232,9 @@ describe 'get-depports' {
         # Windows triplet links.
         $xp   = @(get-depports 'x86-mingw-static')
         $full = @(get-depports 'x64-windows-static')
+
+        # (and curl, which the XP triplet has and the others do not)
+        $xp = @($xp | ?{ $_ -notlike 'curl*' })
 
         $xp.Count | should -be ($full.Count - @(get-xpskipports).Count)
 

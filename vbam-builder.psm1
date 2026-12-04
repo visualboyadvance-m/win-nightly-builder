@@ -120,21 +120,25 @@ elseif ($islinux) {
 # qtbase is named with its features rather than bare, and $QT_FEATURES just
 # above is where they are chosen and why.
 #
-# curl and expat are the online updater's two libraries: curl is its transport
-# and expat parses the appcast. The emulator names both for every target, so
-# both are built and published for every triplet here.
+# curl and expat are the online updater's libraries: expat parses the appcast
+# and curl is its HTTP client where the OS's own is not used. The emulator
+# names expat for every target and curl only for the XP triplet, Android and
+# Linux: on the other Windows triplets and on macOS wxSparkle downloads
+# through wxWebRequest or the OS itself (WinHTTP, NSURLSession), and
+# get-depports takes curl back out of their lists. What a triplet stops
+# asking for is removed from the trees and the server by the orphan pass in
+# vcpkg-daily.ps1 -- curl, and the openssl that came in under it.
 #
-# curl asks for [core,openssl] on every triplet: one TLS backend, rather than
-# a backend added to the port's defaults. Naming a feature does not displace
-# them, and curl's default feature is ssl, which resolves to sspi -- schannel
-# -- on Windows, so curl[openssl] had compiled both backends into every
-# Windows package and left curl's own ordering to pick between them. core
-# turns the defaults off.
+# curl asks for [core,openssl]: one TLS backend, rather than a backend added
+# to the port's defaults. Naming a feature does not displace them, and curl's
+# default feature is ssl, which resolves to sspi -- schannel -- on Windows, so
+# curl[openssl] had compiled both backends into every Windows package and left
+# curl's own ordering to pick between them. core turns the defaults off.
 #
-# OpenSSL everywhere also settles the XP triplet, the one that cannot take
+# OpenSSL is also what the XP triplet needs, the one that cannot take
 # schannel at all: XP's stops at TLS 1.0 and SHA-1 certificates, so a curl
-# built on it reaches nothing on today's web. OpenSSL brings its own TLS and
-# its own trust store.
+# built on it reaches nothing on today's web. OpenSSL brings its own TLS, and
+# wxSparkle gives it the CA certificates it embeds.
 $DEP_PORTS      = echo zlib bzip2 'liblzma[tools]' lua pthreads 'curl[core,openssl]' expat 'sdl3[vulkan,libusb]' faudio gettext-libintl "qtbase[$($QT_FEATURES -join ',')]" qttools nanosvg 'wxwidgets[core]' openal-soft 'ffmpeg[x264,x265]'
 
 # Ports the XP target never gets, whatever the rest of the host list holds.
@@ -153,6 +157,11 @@ $DEP_PORTS      = echo zlib bzip2 'liblzma[tools]' lua pthreads 'curl[core,opens
 # daily between then and 2026-11-17 failed on them. That half is history now:
 # icu is not in $QT_FEATURES, so nothing asks i686 to build it.
 $XP_SKIP_PORTS  = 'qtbase','qttools'
+
+# Ports the Windows triplets other than XP's and the macOS ones never get: the
+# updater's HTTP client, which they have from wxWebRequest or the OS. See the
+# note above $DEP_PORTS.
+$NO_CURL_PORTS  = 'curl'
 
 # The set before any host's desktop additions. $ANDROID_DEP_PORTS is built from
 # this rather than from $DEP_PORTS, which by then carries GTK, X11 and friends.
@@ -1360,7 +1369,8 @@ function resolve-triplets {
 }
 
 # The port list a triplet wants: Android takes the cross list, everything else
-# the host's own, and the XP target the host's own without libusb or Qt.
+# the host's own, the XP target the host's own without libusb or Qt, and the
+# other Windows triplets and macOS the host's own without curl.
 # Callers pass the triplet object or its name.
 #
 # libusb arrives as SDL3's libusb feature and nothing else asks for it. It
@@ -1384,6 +1394,12 @@ function get-depports([alias('t')][string]$triplet = '') {
 	# Matched on the port name alone: the list holds names, and an entry here
 	# may carry a feature set -- qtbase does -- which would never equal one.
 	return @($ports | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:XP_SKIP_PORTS })
+    }
+
+    # The other Windows triplets and macOS have no curl: the updater downloads
+    # through wxWebRequest or the OS there. See the note above $DEP_PORTS.
+    if ($triplet -match '-(windows|mingw|osx)') {
+	return @($script:DEP_PORTS | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:NO_CURL_PORTS })
     }
 
     $script:DEP_PORTS
@@ -2347,8 +2363,8 @@ function get-taskaction {
 # get-buildhosts rather than get-hosttriplets, which would be one character
 # from get-hosttriplet while answering with a different set of triplets. The
 # port lists need no name of their own: get-depports with no triplet is the
-# list every triplet links, and get-depports with an android one is the
-# android list.
+# host's whole list, and get-depports with an android one is the android
+# list.
 function get-root              { $script:ROOT }
 function get-reposroot         { $script:REPOS_ROOT }
 function get-triplets          { $script:TRIPLETS }
