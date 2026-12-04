@@ -390,10 +390,24 @@ if (-not $disable_wx_update -and 'wxwidgets' -in $selected_port_names) {
 
         # Read at the pinned commit, not at master, or the version recorded
         # here can be one from a commit the port does not build.
+        #
+        # Matched on the #define itself, within its line. The content is one
+        # string, so the old '.*wxVERSION_STRING\D+([\d.]+)' could run across
+        # lines, and once upstream added a comment naming wxVERSION_STRING
+        # above the #define it took the comment and ran on to the 3 of
+        # wxMAJOR_VERSION: on 2026-12-03 the port's version became "3-1".
         $wx_master_ver = (
             iwr -usebasicparsing "https://raw.githubusercontent.com/wxWidgets/wxWidgets/$wx_sha/include/wx/version.h" | % content |
-            sls '.*wxVERSION_STRING\D+([\d.]+).*' | select -first 1
+            sls '(?m)^[ \t]*#[ \t]*define[ \t]+wxVERSION_STRING[ \t]+wxT\("wxWidgets[ \t]+(\d+(?:\.\d+)+)' | select -first 1
         ).matches.groups[1].value
+
+        # Better the port keep the version it has than take one nothing
+        # parsed.
+        if (-not $wx_master_ver) {
+            write-warning 'could not read wxVERSION_STRING from version.h; keeping the port version'
+
+            $wx_master_ver = ((gc -raw wxwidgets/vcpkg.json) -replace '(?s).*"version": "([^-"]+)-.*', '$1')
+        }
 
         set-contentlf wxwidgets/vcpkg.json `
             @(gc wxwidgets/vcpkg.json | %{
