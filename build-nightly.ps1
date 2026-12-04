@@ -29,6 +29,25 @@ function get-tripletrepo($triplet) {
     )
 }
 
+# The commit a checkout last built and published in full, kept inside its .git
+# directory where no pull, reset or clean touches it. See where the plan reads
+# it.
+function get-lastbuiltfile($repo_path) {
+    join-path $repo_path '.git/vbam-nightly-built'
+}
+
+function get-lastbuilt($repo_path) {
+    $file = get-lastbuiltfile $repo_path
+
+    if (test-path $file) {
+	"$(gc $file -ea ignore | select -first 1)".trim()
+    }
+}
+
+function set-lastbuilt($repo_path, [string]$commit) {
+    set-content -encoding ascii (get-lastbuiltfile $repo_path) $commit
+}
+
 # On Windows this is the grep.exe from Git for Windows, spelled with the
 # extension so it is not taken for a PowerShell command; elsewhere it is the
 # binary's own path, resolved rather than named because a grep function in the
@@ -102,16 +121,32 @@ foreach ($repo_path in @($build_triplets | %{ get-tripletrepo $_ } | select -uni
     git submodule update --init --recursive
     git submodule update
 
-    $head    = $(git rev-parse --short HEAD)
+    # Compared against the commit this checkout last built and published, not
+    # against HEAD. The pull below moves HEAD before anything is compiled, so
+    # with HEAD as the answer a run that died part way -- killed, rebooted, or
+    # one whose triplets failed to build or upload -- left the next one
+    # believing the commit had gone out: on 2026-12-04 a nightly stopped at
+    # 12:34 and its successor said "No changes to build" with nothing
+    # published. HEAD is the fallback for a checkout with no record yet, or one
+    # whose recorded commit history no longer has.
+    $base = $(git rev-parse --short HEAD)
+    $built = get-lastbuilt $repo_path
+
+    if ($built) {
+	git cat-file -e "${built}^{commit}" 2>$null
+
+	if ($LASTEXITCODE -eq 0) { $base = $built }
+    }
+
     $current = $(git rev-parse --short origin/master)
 
     $sources_changed = $(
-	git diff --name-only "${head}..${current}" `
+	git diff --name-only "${base}..${current}" `
 	    | & $grep -cE 'cmake|CMake|\.(c|cpp|java|h|in|xrc|xml|rc|cmd|xpm|ico|icns|png|svg)$' `
     )
 
     $translations_changed = $(
-	git diff --name-only "${head}..${current}" `
+	git diff --name-only "${base}..${current}" `
 	    | & $grep -cE 'po/wxvbam/.*\.po$' `
     )
 
@@ -143,6 +178,10 @@ foreach ($repo_path in @($build_triplets | %{ get-tripletrepo $_ } | select -uni
 
     git pull --rebase
 
+    # What this run builds, recorded once everything from this checkout is
+    # published.
+    $commit = $(git rev-parse HEAD)
+
     popd
 
     unlock-git $repo_lock
@@ -156,7 +195,8 @@ foreach ($repo_path in @($build_triplets | %{ get-tripletrepo $_ } | select -uni
     }
 
     $plan += @($repo_triplets | %{
-	@{ triplet = $_; repo = $repo_path; translations_only = $translations_only }
+	@{ triplet = $_; repo = $repo_path; translations_only = $translations_only
+	   commit = $commit; staged = @() }
     })
 }
 
@@ -317,6 +357,7 @@ foreach ($item in $plan) {
     if (-not $found) {
 	$build_failures += "$($item.triplet): built, but left no $artifacts to publish"
 	write-warning "$($item.triplet): built, but left no $artifacts to publish"
+	$item.failed = $true
 	continue
     }
 
@@ -334,8 +375,11 @@ foreach ($item in $plan) {
     catch {
 	$build_failures += "$($item.triplet): could not stage ${artifacts}: $($_.exception.message)"
 	write-warning "$($item.triplet): could not stage ${artifacts}: $($_.exception.message)"
+	$item.failed = $true
 	continue
     }
+
+    $item.staged = @($found | %{ $_.name })
 }
 
 pushd $stage_dir
@@ -375,6 +419,24 @@ gci -n | %{
 popd
 
 ri -r -fo $stage_dir
+
+# A checkout's commit counts as built once every triplet planned from it built,
+# staged and uploaded. Anything short of that leaves the record where it was,
+# so the next run builds it again rather than finding nothing new.
+foreach ($repo_path in @($plan | %{ $_.repo } | select -unique)) {
+    $items = @($plan | ?{ $_.repo -eq $repo_path })
+
+    $incomplete = @($items | ?{
+	$_.failed -or @($_.staged | ?{ $_ -in $upload_failures }).count
+    })
+
+    if ($incomplete) {
+	"INFO: $(split-path -leaf $repo_path): not everything was published; the next run builds it again."
+	continue
+    }
+
+    set-lastbuilt $repo_path $items[0].commit
+}
 
 # Not "successful" when something did not go out: a nightly that says it
 # published and did not is the one failure nobody goes looking for. The run
