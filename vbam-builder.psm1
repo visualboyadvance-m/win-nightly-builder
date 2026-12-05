@@ -89,16 +89,17 @@ function install-setupmodules {
 # typo, and a typo in a list's name would otherwise be the list quietly
 # missing.
 $BUILDER_CONFIG_KEYS = @{
-    ''                       = 'triplets','android-triplets','primary-triplet','toolkits','qt-features',
+    ''                       = 'triplets','android-triplets','primary-triplet','msvc-toolkits','port-features',
                                'dep-ports','xp','no-curl-ports','host-dep-ports','overlay-ports',
                                'master-overlay-ports','port-fixer'
     'triplets'               = 'windows','linux','macos'
     'primary-triplet'        = 'windows','linux','macos'
-    'qt-features'            = 'common','windows','linux','macos','android'
-    'qt-features.android'    = 'remove','add'
+    'port-features[]'        = 'common','windows','linux','macos','android','xp'
+    'port-features[].target' = 'remove','add'
     'dep-ports'              = 'common','windows','linux','macos','android'
-    'dep-ports.android'      = 'add','specs'
-    'xp'                     = 'skip','specs'
+    'dep-ports.android'      = 'add'
+    'xp'                     = 'skip'
+    'overlay-ports[]'        = 'name','directory-path'
     'master-overlay-ports[]' = 'port','overlay','upstream','branch','ref-var','sha512-var',
                                'submodules','version','spec'
     'submodules[]'           = 'path','upstream','ref-var','sha512-var'
@@ -115,6 +116,9 @@ function assert-configkeys($map, [string]$where, [string]$kind = $where, [string
     if ($map -isnot [System.Collections.IDictionary]) {
         throw "${file}: $(if ($where) { $where } else { 'the file' }) has to be a mapping"
     }
+
+    # Any key at all, only the shape checked: a mapping of port names.
+    if ($kind -eq '__ports__') { return }
 
     $allowed = $script:BUILDER_CONFIG_KEYS[$kind]
 
@@ -161,29 +165,6 @@ function get-configlist($value, [string]$where) {
     }
 }
 
-# A name-to-spec mapping, such as xp.specs, as a hashtable.
-function get-configspecs($value, [string]$where) {
-    $specs = @{}
-
-    if ($null -eq $value) { return $specs }
-
-    if ($value -isnot [System.Collections.IDictionary]) {
-        throw "builder.yml: $where has to be a mapping of port names to specs"
-    }
-
-    foreach ($key in @($value.keys)) {
-        $spec = $value[$key]
-
-        if ($spec -isnot [string]) {
-            throw "builder.yml: $where.$key has to be a port spec, quoted"
-        }
-
-        $specs["$key"] = $spec
-    }
-
-    $specs
-}
-
 # Swap the entries a specs mapping names for the spec it gives them, matched
 # on the port name alone, so 'sdl3' replaces 'sdl3[vulkan,libusb]'.
 function set-portspecs([string[]]$ports, [hashtable]$specs) {
@@ -195,7 +176,8 @@ function set-portspecs([string[]]$ports, [hashtable]$specs) {
 }
 
 # A path from builder.yml: absolute as it stands, ~ for the home directory, and
-# anything else relative to the source/repos directory the checkouts are in.
+# anything else relative to the directory this module is in -- ../vcpkg-overlay
+# is the overlay checked out beside it.
 function resolve-configpath([string]$path) {
     if (-not $path) { return $path }
 
@@ -207,7 +189,7 @@ function resolve-configpath([string]$path) {
 
     if ([IO.Path]::IsPathRooted($path)) { return $path }
 
-    join-path $script:REPOS_ROOT $path
+    [IO.Path]::GetFullPath((join-path $PSScriptRoot $path))
 }
 
 # One YAML file, parsed and its keys checked; the name in the messages is
@@ -240,12 +222,25 @@ function read-configfile([string]$path) {
 
     assert-configkeys $config '' '' $file
 
-    foreach ($section in 'triplets','primary-triplet','qt-features','dep-ports','xp','port-fixer') {
+    foreach ($section in 'triplets','primary-triplet','dep-ports','xp','port-fixer') {
         assert-configkeys (get-configvalue $config $section) $section $section $file
     }
 
-    assert-configkeys (get-configvalue $config 'qt-features','android') 'qt-features.android' 'qt-features.android' $file
-    assert-configkeys (get-configvalue $config 'dep-ports','android')   'dep-ports.android'   'dep-ports.android'   $file
+    assert-configkeys (get-configvalue $config 'dep-ports','android') 'dep-ports.android' 'dep-ports.android' $file
+
+    # A mapping of port names, each a mapping of targets, android and xp each
+    # a remove and an add.
+    $port_features = get-configvalue $config 'port-features'
+
+    assert-configkeys $port_features 'port-features' '__ports__' $file
+
+    foreach ($name in @(if ($port_features) { $port_features.keys })) {
+        assert-configkeys $port_features[$name] "port-features.$name" 'port-features[]' $file
+
+        foreach ($target in 'android','xp') {
+            assert-configkeys (get-configvalue $port_features $name,$target) "port-features.$name.$target" 'port-features[].target' $file
+        }
+    }
 
     $config
 }
@@ -311,48 +306,79 @@ function get-builderlists {
 
     $lists = [ordered]@{}
 
-    # Qt's features: the common set, then this platform's additions. Android
-    # starts from the common set again, never from a platform's.
-    
-    $lists.COMMON_QT_FEATURES = @(get-configlist (get-configvalue $config 'qt-features','common') 'qt-features.common')
+    # Each port-features entry's feature list for the desktop -- common, then
+    # this platform's additions -- for Android, from the common set and never a
+    # platform's, and for XP, from the Windows set.
+    $desktop = @{}
+    $android = @{}
+    $xp      = @{}
 
-    if (-not $lists.COMMON_QT_FEATURES) { throw 'builder.yml: qt-features.common is empty' }
+    $port_features = get-configvalue $config 'port-features'
 
-    $lists.QT_FEATURES = @($lists.COMMON_QT_FEATURES) + @(get-configlist (get-configvalue $config 'qt-features',$platform) "qt-features.$platform")
+    foreach ($name in @(if ($port_features) { $port_features.keys })) {
+        $where  = "port-features.$name"
+        $common = @(get-configlist (get-configvalue $port_features $name,'common') "$where.common")
 
-    $qt_remove  = @(get-configlist (get-configvalue $config 'qt-features','android','remove') 'qt-features.android.remove')
+        $desktop[$name] = @($common) + @(get-configlist (get-configvalue $port_features $name,$platform) "$where.$platform")
 
-    $lists.ANDROID_QT_FEATURES = @($lists.COMMON_QT_FEATURES | ?{ $_ -notin $qt_remove }) +
-                                 @(get-configlist (get-configvalue $config 'qt-features','android','add') 'qt-features.android.add')
+        $remove = @(get-configlist (get-configvalue $port_features $name,'android','remove') "$where.android.remove")
+        $android[$name] = @($common | ?{ $_ -notin $remove }) +
+                          @(get-configlist (get-configvalue $port_features $name,'android','add') "$where.android.add")
 
-    # The port lists. qtbase is named bare in the file and given the Qt
-    # features here, the desktop set or Android's.
+        $windows = @($common) + @(get-configlist (get-configvalue $port_features $name,'windows') "$where.windows")
+        $remove  = @(get-configlist (get-configvalue $port_features $name,'xp','remove') "$where.xp.remove")
+        $xp[$name] = @($windows | ?{ $_ -notin $remove }) +
+                     @(get-configlist (get-configvalue $port_features $name,'xp','add') "$where.xp.add")
+    }
+
+    # A list's entries with the features port-features gives them. A port it
+    # covers has to be named bare, or there would be two feature lists for it
+    # and no saying which wins.
+    $with_features = {
+        param([string[]]$ports, [hashtable]$features, [string]$where)
+
+        @($ports | %{
+            $name = $_ -replace '\[[^\]]+\]',''
+
+            if (-not $features.contains($name)) { return $_ }
+
+            if ($_ -ne $name) {
+                throw "builder.yml: name $name bare in $where; its features come from port-features"
+            }
+
+            if (@($features[$name])) { "$name[$(@($features[$name]) -join ',')]" } else { $name }
+        })
+    }
+
     $common = @(get-configlist (get-configvalue $config 'dep-ports','common') 'dep-ports.common')
 
     if (-not $common) { throw 'builder.yml: dep-ports.common is empty' }
 
-    if (@($common | ?{ $_ -match '^qtbase\[' })) {
-        throw 'builder.yml: name qtbase bare in dep-ports.common; its features come from qt-features'
+    $lists.COMMON_DEP_PORTS = & $with_features $common $desktop 'dep-ports.common'
+
+    $lists.DEP_PORTS = @(& $with_features @(get-configlist (get-configvalue $config 'dep-ports',$platform) "dep-ports.$platform") `
+                             $desktop "dep-ports.$platform") + @($lists.COMMON_DEP_PORTS)
+
+    $lists.ANDROID_DEP_PORTS = @(& $with_features @(get-configlist (get-configvalue $config 'dep-ports','android','add') 'dep-ports.android.add') `
+                                     $android 'dep-ports.android.add') +
+                               @(& $with_features $common $android 'dep-ports.common')
+
+    $lists.HOST_DEP_PORTS = @(& $with_features @(get-configlist (get-configvalue $config 'host-dep-ports') 'host-dep-ports') `
+                                  $desktop 'host-dep-ports')
+
+    # The specs get-depports swaps into the XP list, a port name to its spec.
+    $lists.XP_SPECS = @{}
+
+    foreach ($name in @($xp.keys)) {
+        $lists.XP_SPECS[$name] = $(if (@($xp[$name])) { "$name[$(@($xp[$name]) -join ',')]" } else { $name })
     }
 
-    $with_qt = {
-        param([string[]]$ports, [string[]]$features)
-        @($ports | %{ if ($_ -eq 'qtbase') { "qtbase[$($features -join ',')]" } else { $_ } })
-    }
-
-    $lists.COMMON_DEP_PORTS = & $with_qt $common $lists.QT_FEATURES
-
-    $lists.DEP_PORTS = @(get-configlist (get-configvalue $config 'dep-ports',$platform) "dep-ports.$platform") + @($lists.COMMON_DEP_PORTS)
-
-    $lists.ANDROID_SPECS = get-configspecs (get-configvalue $config 'dep-ports','android','specs') 'dep-ports.android.specs'
-
-    $lists.ANDROID_DEP_PORTS = @(get-configlist (get-configvalue $config 'dep-ports','android','add') 'dep-ports.android.add') +
-                               @(set-portspecs (& $with_qt $common $lists.ANDROID_QT_FEATURES) $lists.ANDROID_SPECS)
-
-    $lists.HOST_DEP_PORTS = @(get-configlist (get-configvalue $config 'host-dep-ports') 'host-dep-ports')
+    # Qt's, which the module has always kept on their own.
+    $lists.COMMON_QT_FEATURES  = @(get-configlist (get-configvalue $port_features 'qtbase','common') 'port-features.qtbase.common')
+    $lists.QT_FEATURES         = @($desktop['qtbase'])
+    $lists.ANDROID_QT_FEATURES = @($android['qtbase'])
 
     $lists.XP_SKIP_PORTS = @(get-configlist (get-configvalue $config 'xp','skip') 'xp.skip')
-    $lists.XP_SPECS      = get-configspecs (get-configvalue $config 'xp','specs') 'xp.specs'
     $lists.NO_CURL_PORTS = @(get-configlist (get-configvalue $config 'no-curl-ports') 'no-curl-ports')
 
     $lists.DEP_PORT_NAMES         = @($lists.DEP_PORTS)         -replace '\[[^\]]+\]',''
@@ -372,7 +398,7 @@ function get-builderlists {
 
     $lists.TRIPLETS         = $triplets
     $lists.ANDROID_TRIPLETS = @(get-configlist (get-configvalue $config 'android-triplets') 'android-triplets')
-    $lists.TOOLKITS         = @(get-configlist (get-configvalue $config 'toolkits') 'toolkits')
+    $lists.TOOLKITS         = @(get-configlist (get-configvalue $config 'msvc-toolkits') 'msvc-toolkits')
 
     # The triplets that can host a build on this platform: the plain OS ones,
     # with neither -static nor mingw, which are the triplets vcpkg builds host
@@ -392,9 +418,12 @@ function get-builderlists {
 
     $lists.PRIMARY_TRIPLET = $primary
 
-    $lists.OVERLAY_PORTS = resolve-configpath $(if ($config['overlay-ports']) { "$($config['overlay-ports'])" } else { 'vcpkg-overlay' })
+    # The overlays by name; the first is the one the builds use.
+    $lists.OVERLAYS = get-overlayconfig (get-configvalue $config 'overlay-ports')
 
-    $lists.MASTER_OVERLAY_PORTS = @(get-masteroverlayconfig (get-configvalue $config 'master-overlay-ports') $lists.OVERLAY_PORTS)
+    $lists.OVERLAY_PORTS = @($lists.OVERLAYS.values)[0]
+
+    $lists.MASTER_OVERLAY_PORTS = @(get-masteroverlayconfig (get-configvalue $config 'master-overlay-ports') $lists.OVERLAYS)
 
     $fixer = get-configvalue $config 'port-fixer'
 
@@ -408,8 +437,40 @@ function get-builderlists {
     $lists
 }
 
+# overlay-ports, as an ordered name -> directory, the directories resolved.
+function get-overlayconfig($entries) {
+    if ($null -eq $entries -or $entries -is [System.Collections.IDictionary] -or $entries -is [string]) {
+        throw 'builder.yml: overlay-ports has to be a list of overlays, each with a name and a directory-path'
+    }
+
+    $overlays = [ordered]@{}
+    $i        = 0
+
+    foreach ($entry in $entries) {
+        $where = "overlay-ports[$i]"
+
+        assert-configkeys $entry $where 'overlay-ports[]'
+
+        foreach ($required in 'name','directory-path') {
+            if (-not $entry[$required]) { throw "builder.yml: $where has no $required" }
+        }
+
+        $name = "$($entry['name'])"
+
+        if ($overlays.contains($name)) { throw "builder.yml: overlay-ports names $name twice" }
+
+        $overlays[$name] = resolve-configpath "$($entry['directory-path'])"
+
+        $i++
+    }
+
+    if (-not $overlays.count) { throw 'builder.yml: overlay-ports is empty' }
+
+    $overlays
+}
+
 # The master-overlay-ports entries, checked and with their paths resolved.
-function get-masteroverlayconfig($entries, [string]$default_overlay) {
+function get-masteroverlayconfig($entries, $overlays) {
     if ($null -eq $entries) { return }
 
     if ($entries -is [System.Collections.IDictionary] -or $entries -is [string]) {
@@ -457,6 +518,16 @@ function get-masteroverlayconfig($entries, [string]$default_overlay) {
             $j++
         }
 
+        $overlay = @($overlays.values)[0]
+
+        if ($entry['overlay']) {
+            if (-not $overlays.contains("$($entry['overlay'])")) {
+                throw "builder.yml: $where.overlay names $($entry['overlay']), which is not in overlay-ports"
+            }
+
+            $overlay = $overlays["$($entry['overlay'])"]
+        }
+
         $version = $entry['version']
 
         if ($null -ne $version) {
@@ -472,7 +543,7 @@ function get-masteroverlayconfig($entries, [string]$default_overlay) {
 
         [PSCustomObject]@{
             Port           = "$($entry['port'])"
-            Overlay        = $(if ($entry['overlay']) { resolve-configpath "$($entry['overlay'])" } else { $default_overlay })
+            Overlay        = $overlay
             Upstream       = "$($entry['upstream'])" -replace '(\.git)?/?$',''
             Branch         = "$($entry['branch'])"
             RefVar         = "$($entry['ref-var'])"
@@ -2768,16 +2839,37 @@ function get-masterportspec($entry, [string]$triplet) {
 # Build a port out of an overlay on one triplet, against what is already
 # installed for that triplet, and say whether it built.
 #
-# vcpkg build, not install: it builds the one port and installs nothing, taking
-# the dependencies from the tree as they are, so a test of the port leaves the
-# tree the daily is about to upgrade exactly as it found it. Its buildtrees and
-# packages go under the port's own directory rather than the tree's, where they
-# would collide with the daily building the same port later and leave the
-# failed build's logs for the next run to overwrite.
+# vcpkg install, never with --recurse: without it vcpkg will not take out and
+# rebuild a package already installed, so the port is the one package it can
+# build and nothing it depends on is touched. A dry run first says whether it
+# would build anything but the port. If it would, the tree is missing what the
+# port builds on -- a builder that has not built the triplet yet -- which is
+# nothing a change to the port could fix, and is reported as DepsMissing
+# rather than built.
 #
-# vcpkg build refuses a port that is installed already, which on a builder it
-# always is, so it builds against an install root of its own: see
-# new-testinstallroot.
+# Where it installs is the difference between the two ways this is used.
+#
+# -intree installs into the tree itself, the port taken out of it first:
+# update-masteroverlayport's builds, so that the update that passes is the
+# package the tree has and the daily, finding it current, does not build it
+# again. Under the tree's "inuse" lock, which a nightly building out of the
+# tree holds, so a build does not watch the port vanish from under it. A build
+# that fails leaves the tree without the port, and the daily's own install puts
+# back whatever the overlay then pins.
+#
+# Without it -- the fixer's builds, through test-overlay-port.ps1 -- it
+# installs into an install root of its own made from the tree's (see
+# new-testinstallroot), and the tree is left exactly as it was found, however
+# many tries a fix takes.
+#
+# A binary cache would have let the second kind be restored into the tree
+# instead, but the trees have no ABIs to key one on: the daily installs with
+# --no-binarycaching, which records none, and wxwidgets and most of what it
+# builds on have none.
+#
+# The buildtrees and packages go under the port's own directory either way,
+# where a failed build's logs stay for the fixer instead of colliding with the
+# daily building the same port later.
 #
 # The overlay is swapped in through VCPKG_OVERLAY_PORTS only after
 # enter-buildenv, which points the overlay triplets at the main overlay's
@@ -2790,9 +2882,6 @@ function get-masterportspec($entry, [string]$triplet) {
 # already pulled them.
 #
 # Returns Success, the log of vcpkg's output, and where vcpkg's own logs are.
-# DepsMissing says the build never started because a dependency is not
-# installed in the tree -- a builder that has not built the triplet yet -- which
-# is nothing a change to the port could fix.
 function test-overlayport {
     param(
         [parameter(mandatory)][string]$port,
@@ -2801,6 +2890,7 @@ function test-overlayport {
         [string]$spec,
         [string]$work_dir,
         [string]$log,
+        [switch]$intree,
         [switch]$noupdate
     )
 
@@ -2813,7 +2903,7 @@ function test-overlayport {
 
     $buildtrees = join-path $work_dir 'buildtrees'
     $packages   = join-path $work_dir 'packages'
-    $installed  = join-path $work_dir 'installed'
+    $scratch    = join-path $work_dir 'installed'
 
     if (-not $log) { $log = join-path $work_dir 'build.log' }
 
@@ -2821,57 +2911,102 @@ function test-overlayport {
 
     # A fresh start each time: the logs left in buildtrees are what the fixer
     # reads, and one left over from an earlier build would be read as this one.
-    foreach ($dir in $buildtrees, $packages, $installed) {
+    foreach ($dir in $buildtrees, $packages, $scratch) {
         if (test-path $dir) { ri -r -fo $dir -ea ignore }
     }
 
     $saved_overlay = $env:VCPKG_OVERLAY_PORTS
     $ok            = $false
     $deps_missing  = $false
+    $lines         = @()
+    $lock          = $null
 
     try {
         if ($noupdate) { $script:updated_toolkits[''] = $true }
 
-        enter-buildenv $triplet ''
+        # What it prints -- the pulls -- to the log, not into what this
+        # returns.
+        enter-buildenv $triplet '' | %{ write-host $_ }
 
         $env:VCPKG_OVERLAY_PORTS = $overlay
 
         $host_triplet = get-hosttriplet
 
-        new-testinstallroot -from (join-path $env:VCPKG_ROOT 'installed') -to $installed `
-            -triplets @($triplet, $host_triplet) -port $port -triplet $triplet
+        $common = @('--triplet', $triplet, '--host-triplet', $host_triplet, '--allow-unsupported',
+                    "--x-buildtrees-root=$buildtrees", "--x-packages-root=$packages")
 
-        write-host "INFO: building $spec for $triplet from $overlay; output in $log"
+        if ($intree) {
+            $lock = lock-git $env:VCPKG_ROOT -kind 'inuse'
+        }
+        else {
+            new-testinstallroot -from (join-path $env:VCPKG_ROOT 'installed') -to $scratch `
+                -triplets @($triplet, $host_triplet) -port $port -triplet $triplet
 
-        # Into the log as it goes, not only at the end: a build is long, and
-        # one that hangs should say how far it got.
-        $lines = @(invoke-vcpkg build $spec --triplet $triplet --host-triplet $host_triplet `
-                       "--x-install-root=$installed" "--x-buildtrees-root=$buildtrees" `
-                       "--x-packages-root=$packages" 2>&1 |
-                   %{ $line = "$_"; write-host $line; $line })
+            $common += "--x-install-root=$scratch"
+        }
 
-        $ok = $lastexitcode -eq 0
+        # With the port still in the tree, the plan for an -intree build is of
+        # what else is missing, which is the question.
+        $plan  = @(invoke-vcpkg install $spec @common --dry-run 2>&1 | %{ "$_" })
+        $extra = @(get-plannedbuilds $plan | ?{ $_ -ne $port })
+
+        if ($extra) {
+            $deps_missing = $true
+            $lines        = @($plan)
+
+            write-host ("INFO: $triplet does not have what $port builds on installed: building $spec " +
+                        "here would build $($extra -join ', ') too.")
+        }
+        else {
+            if ($intree) {
+                write-host "INFO: taking ${port}:$triplet out of $env:VCPKG_ROOT to install the update in its place."
+
+                invoke-vcpkg remove "${port}:$triplet" 2>&1 | %{ write-host "$_" }
+
+                # Something installed depends on it, and without --recurse
+                # vcpkg will not take it out. Installing over it would find it
+                # installed and build nothing, so build where it is not: the
+                # daily rebuilds it, and what depends on it, in the tree.
+                if ($lastexitcode -ne 0) {
+                    write-host "INFO: ${port}:$triplet could not be taken out of the tree; building it apart instead."
+
+                    $intree = $false
+
+                    unlock-git $lock
+                    $lock = $null
+
+                    new-testinstallroot -from (join-path $env:VCPKG_ROOT 'installed') -to $scratch `
+                        -triplets @($triplet, $host_triplet) -port $port -triplet $triplet
+
+                    $common += "--x-install-root=$scratch"
+                }
+            }
+
+            write-host ("INFO: building $spec for $triplet from $overlay into " +
+                        "$(if ($intree) { $env:VCPKG_ROOT } else { $scratch }); output in $log")
+
+            # Into the log as it goes, not only at the end: a build is long,
+            # and one that hangs should say how far it got.
+            $lines = @(invoke-vcpkg install $spec @common 2>&1 | %{ $line = "$_"; write-host $line; $line })
+
+            $ok = $lastexitcode -eq 0
+        }
 
         [IO.File]::WriteAllLines($log, [string[]]$lines)
-
-        if (-not $ok) {
-            # What vcpkg says, as of 2026-12: "The build command requires all
-            # dependencies to be already installed. The following dependencies
-            # are missing:", then the list.
-            $deps_missing = [bool]@($lines | ?{ $_ -match 'requires all dependencies to be already installed|following dependencies are missing' })
-        }
     }
     finally {
+        unlock-git $lock
+
         $env:VCPKG_OVERLAY_PORTS = $saved_overlay
 
         exit-buildenv
 
         # Links into the real tree and a copy of its database, of no use to
         # anyone once the build is over.
-        if (test-path $installed) { ri -r -fo $installed -ea ignore }
+        if (test-path $scratch) { ri -r -fo $scratch -ea ignore }
     }
 
-    write-host "INFO: $spec for $triplet $(if ($ok) { 'built' } else { 'failed to build' })."
+    write-host "INFO: $spec for $triplet $(if ($ok) { 'built' } elseif ($deps_missing) { 'was not built' } else { 'failed to build' })."
 
     [PSCustomObject]@{
         Success     = $ok
@@ -2880,6 +3015,27 @@ function test-overlayport {
         Triplet     = $triplet
         Log         = $log
         BuildTrees  = join-path $buildtrees $port
+    }
+}
+
+# The ports an install plan says it will build, by name, out of
+#
+#     The following packages will be built and installed:
+#         wxwidgets[core]:x64-windows-static@3.9.0-4#18 -- C:\...\wxwidgets
+#       * zlib:x64-windows-static@1.3.1
+#
+# and nothing a plan says about packages already installed.
+function get-plannedbuilds([string[]]$lines) {
+    $in_built = $false
+
+    foreach ($line in $lines) {
+        if ($line -match '^The following packages will be (re)?built and installed:') { $in_built = $true; continue }
+
+        if ($in_built) {
+            if ($line -match '^\s+\*?\s*([^\s\[:*]+)(\[[^\]]*\])?:\S+') { $matches[1]; continue }
+
+            $in_built = $false
+        }
     }
 }
 
@@ -3019,7 +3175,7 @@ Build again after each change with exactly this PowerShell command, which exits 
 
     $build
 
-It builds the port against the dependencies already installed and installs nothing. Do not run vcpkg install, remove or upgrade, and do not change the vcpkg trees under $($script:REPOS_ROOT): other builds use them.
+It builds the port against the dependencies already installed, in a scratch install root, and changes nothing in the vcpkg trees. Do not run vcpkg install, remove or upgrade yourself, and do not change the vcpkg trees under $($script:REPOS_ROOT): other builds use them.
 
 ## When the build passes
 
@@ -3198,10 +3354,6 @@ function publish-overlayworktree([string]$worktree, $entry, [string]$sha, [strin
 # and the last state of the worktree is kept on the overlay branch
 # master-update-failed/<port> for a person to pick up.
 #
-# update-master-overlay-port is the name to call it by, and an alias: a
-# function's own name may not have a hyphen in its noun without every import
-# of the module warning about it, and an alias's may.
-#
 # Returns 'current' when the port is already at the branch's commit, 'updated'
 # when the update was published (or another builder had just published the
 # same one), 'failed' when it was dropped, and 'skipped' when it could not be
@@ -3340,7 +3492,10 @@ function update-masteroverlayport {
 
         if (-not $notest) {
             $spec   = get-masterportspec $entry $triplet
-            $result = test-overlayport -port $port -overlay $worktree -triplet $triplet -spec $spec -work_dir $work_dir
+            # Into the tree: the build that passes is then the package the
+            # daily finds there, and does not build again.
+            $result = test-overlayport -port $port -overlay $worktree -triplet $triplet -spec $spec `
+                          -work_dir $work_dir -intree
 
             if (-not $result.Success -and $result.DepsMissing) {
                 write-warning ("$triplet does not have $port's dependencies installed to test against; " +
@@ -3364,7 +3519,7 @@ function update-masteroverlayport {
                         -attempt $attempt -fixer $fixer | out-null
 
                     $result = test-overlayport -port $port -overlay $worktree -triplet $triplet -spec $spec `
-                                  -work_dir $work_dir -log (join-path $work_dir "build-after-fix-$attempt.log")
+                                  -work_dir $work_dir -log (join-path $work_dir "build-after-fix-$attempt.log") -intree
                 }
 
                 if (-not $result.Success) {
@@ -3440,6 +3595,7 @@ function get-androidtriplets   { $script:ANDROID_TRIPLETS }
 function get-buildhosts        { $script:HOST_TRIPLETS }
 function get-toolkits          { $script:TOOLKITS }
 function get-overlayports      { $script:OVERLAY_PORTS }
+function get-overlays          { $script:OVERLAYS }
 function get-lowdiskgb         { $script:LOW_DISK_GB }
 function get-qtfeatures        { $script:QT_FEATURES }
 function get-commonqtfeatures  { $script:COMMON_QT_FEATURES }
@@ -3497,7 +3653,6 @@ set-alias -force gbh     get-buildhosts
 set-alias -force gtk     get-toolkits
 set-alias -force gqf     get-qtfeatures
 
-set-alias -force update-master-overlay-port update-masteroverlayport
 
 export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-hosttriplet, `
 		              get-depports,get-hostdepports,get-hostports,get-plannedfeatures, `
@@ -3509,7 +3664,7 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git,set-buildtemp, `
 		              update-checkout,lock-git,unlock-git, `
 		              get-root,get-reposroot,get-triplets,get-androidtriplets,get-buildhosts, `
-		              get-toolkits,get-overlayports,get-lowdiskgb, `
+		              get-toolkits,get-overlayports,get-overlays,get-lowdiskgb, `
 		              get-qtfeatures,get-commonqtfeatures,get-androidqtfeatures, `
 		              get-xpskipports,get-portnames,get-androidportnames,get-allportnames, `
 		              get-hosttools,get-hosttoolnames,get-primarytriplet,get-masteroverlayports, `
@@ -3518,4 +3673,4 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              set-contentlf `
 		    -alias vcpkg,ebe,xbe,rt,ght,gdp,ghdp,ghp,gpf,uht,gpstamp,sbl,cfsl,tpn, `
 		           grp,twr,gglp,tgl,gvt,gfs,sfs,gta,iv,ig,uco,lkg,ulg, `
-		           gr,grr,gt,gat,gbh,gtk,gqf,update-master-overlay-port
+		           gr,grr,gt,gat,gbh,gtk,gqf

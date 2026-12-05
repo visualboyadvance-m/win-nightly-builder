@@ -66,85 +66,118 @@ android-triplets:
 
 # The triplet a change to a master overlay port is tried on before it is
 # published (see master-overlay-ports below): the one whose build matters
-# most. One that this host does not build -- x64-linux on an arm64 Linux
+# most, and whose vcpkg tree gets the package that test built, so the daily
+# does not build it again. One that this host does not build -- x64-linux on an arm64 Linux
 # builder -- falls back to the host triplet.
 primary-triplet:
   windows: x64-windows-static
   linux:   x64-linux
   macos:   arm64-osx
 
-# The toolkits beside the default one. Each gets a vcpkg tree of its own next to
-# the default checkout -- v143 installs into vcpkg-v143 beside it -- so this is
-# also the list get-vcpkgtrees builds the lock set from, and the two must not
-# be able to disagree about what trees exist.
-toolkits:
+# The MSVC toolkits beside the default one, on Windows. Each gets a vcpkg tree
+# of its own next to the default checkout -- v143 installs into vcpkg-v143
+# beside it -- so this is also the list get-vcpkgtrees builds the lock set
+# from, and the two must not be able to disagree about what trees exist.
+msvc-toolkits:
   - v143
 
-# What the emulator links out of Qt, named outright instead of taking vcpkg's
-# default feature set. `core` is the token that turns the defaults off; every
-# other name here has to earn its place.
+# The features of the ports whose features differ by target. A port named here
+# is named bare in dep-ports, and gets
 #
-# src/qt/CMakeLists.txt asks find_package for Core, Gui, Widgets, OpenGL,
-# OpenGLWidgets, Network and PrintSupport; src/wx wants Core, Gui, Widgets,
-# PrintSupport and, under ENABLE_GLES, OpenGLWidgets. PrintSupport has no
-# feature of its own -- it arrives with widgets -- and OpenGLWidgets arrives
-# with opengl. freetype, harfbuzz, png and jpeg are what draws that GUI's text
-# and icons; pcre2, doubleconversion, thread and async-io are QtCore's own.
+#   common     on every target,
+#   windows,
+#   linux,
+#   macos      added on that platform -- vcpkg rejects a feature whose
+#              platform expression excludes the triplet, so a platform's own
+#              can only be asked for where it applies --
+#   android    remove: and add: on the common set, never on a platform's: what
+#              the host adds for its own desktop is no use in an APK, and
+#   xp         remove: and add: on the Windows set, for x86-mingw-static.
 #
-# What is deliberately not here, each checked against the source first:
-#
-#   sql, sql-sqlite, sql-psql  the emulator opens no database. sql-psql is also
-#                              how libpq got into the graph, and libpq does not
-#                              compile under the clang the mingw triplets use:
-#                              PostgreSQL maps sigsetjmp onto __builtin_setjmp,
-#                              whose void** argument clang 16 and later reject
-#                              outright rather than warn about.
-#   testlib                    Qt6::Test appears in one comment and nowhere else.
-#   concurrent, dnslookup      no QtConcurrent, QFuture or QDnsLookup anywhere.
-#   sessionmanager             no QSessionManager. Linux takes it anyway, under
-#                              xcb-sm, which asks for it by name.
-#   openssl, brotli            the only sockets are the plain QTcpSocket of the
-#                              GDB remote and the link cable. No TLS, no
-#                              QNetworkAccessManager, so nothing to decompress.
-#   zstd                       nothing compresses a resource with it.
-#   icu                        a very large port Qt wants for collation that
-#                              nothing here asks for -- and the one that cannot
-#                              cross-build to i686 at all; see xp below.
-#
-# The qtbase entry in dep-ports takes these as its feature set; name it bare
-# there.
-qt-features:
-  common: [core, gui, widgets, opengl, network, thread, freetype, harfbuzz,
-           png, jpeg, pcre2, doubleconversion, async-io]
-
-  # The platform's own additions. vcpkg rejects a feature whose platform
-  # expression excludes the triplet, so each of these can only be asked for
-  # where it applies. windeployqt is what puts the Qt DLLs beside the
-  # executable; the X11 and fontconfig set is how Qt opens a window on Linux
-  # at all, and leaving it out builds a Qt that cannot.
-  windows: [windeployqt]
-  linux:   [dbus, egl, fontconfig, xcb, xcb-sm, xcb-xlib, xrender]
-  macos:   []
-
-  # Android starts from common, never from a platform's additions: those are
-  # whatever the running host added for its own desktop -- windeployqt on
-  # Windows, the X11 and fontconfig set on Linux -- and Android wants none of
-  # it. Taking the wrong one asked an Android Qt for xcb, and for egl twice.
+# A port whose features are the same everywhere carries them in dep-ports,
+# as 'curl[core,openssl]' does.
+port-features:
+  # What the emulator links out of Qt, named outright instead of taking vcpkg's
+  # default feature set. `core` is the token that turns the defaults off; every
+  # other name here has to earn its place.
   #
-  # This target draws through GLES rather than desktop GL, so it wants egl and
-  # gles2; it links no QTcpSocket, so network goes. concurrent is left unnamed
-  # although the Android build has it: the port asks for
-  # qtbase[concurrent,thread] of itself on this platform, so naming it would
-  # only repeat the port.
+  # src/qt/CMakeLists.txt asks find_package for Core, Gui, Widgets, OpenGL,
+  # OpenGLWidgets, Network and PrintSupport; src/wx wants Core, Gui, Widgets,
+  # PrintSupport and, under ENABLE_GLES, OpenGLWidgets. PrintSupport has no
+  # feature of its own -- it arrives with widgets -- and OpenGLWidgets arrives
+  # with opengl. freetype, harfbuzz, png and jpeg are what draws that GUI's
+  # text and icons; pcre2, doubleconversion, thread and async-io are QtCore's
+  # own.
   #
-  # testlib is here although the emulator links no QTest: wxQt does. Its CMake
-  # asks find_package for Qt6 Test, which wxUIActionSimulator is built on, and
-  # the wxwidgets port does not declare a qtbase dependency to say so.
-  # Trimming testlib out of the Android set made wxwidgets fail on every
-  # Android triplet whose Qt was rebuilt trimmed.
-  android:
-    remove: [network]
-    add:    [egl, gles2, testlib]
+  # What is deliberately not here, each checked against the source first:
+  #
+  #   sql, sql-sqlite, sql-psql  the emulator opens no database. sql-psql is
+  #                              also how libpq got into the graph, and libpq
+  #                              does not compile under the clang the mingw
+  #                              triplets use: PostgreSQL maps sigsetjmp onto
+  #                              __builtin_setjmp, whose void** argument clang
+  #                              16 and later reject outright.
+  #   testlib                    Qt6::Test appears in one comment and nowhere
+  #                              else -- on the desktop; see android below.
+  #   concurrent, dnslookup      no QtConcurrent, QFuture or QDnsLookup anywhere.
+  #   sessionmanager             no QSessionManager. Linux takes it anyway, under
+  #                              xcb-sm, which asks for it by name.
+  #   openssl, brotli            the only sockets are the plain QTcpSocket of the
+  #                              GDB remote and the link cable. No TLS, no
+  #                              QNetworkAccessManager, so nothing to decompress.
+  #   zstd                       nothing compresses a resource with it.
+  #   icu                        a very large port Qt wants for collation that
+  #                              nothing here asks for -- and the one that cannot
+  #                              cross-build to i686 at all; see xp below.
+  qtbase:
+    common: [core, gui, widgets, opengl, network, thread, freetype, harfbuzz,
+             png, jpeg, pcre2, doubleconversion, async-io]
+
+    # windeployqt is what puts the Qt DLLs beside the executable; the X11 and
+    # fontconfig set is how Qt opens a window on Linux at all, and leaving it
+    # out builds a Qt that cannot.
+    windows: [windeployqt]
+    linux:   [dbus, egl, fontconfig, xcb, xcb-sm, xcb-xlib, xrender]
+
+    # Android draws through GLES rather than desktop GL, so it wants egl and
+    # gles2; it links no QTcpSocket, so network goes. concurrent is left
+    # unnamed although the Android build has it: the port asks for
+    # qtbase[concurrent,thread] of itself on this platform, so naming it would
+    # only repeat the port. Taking the desktop set here once asked an Android
+    # Qt for xcb, and for egl twice.
+    #
+    # testlib is here although the emulator links no QTest: wxQt does. Its
+    # CMake asks find_package for Qt6 Test, which wxUIActionSimulator is built
+    # on, and the wxwidgets port does not declare a qtbase dependency to say
+    # so. Trimming testlib out of the Android set made wxwidgets fail on every
+    # Android triplet whose Qt was rebuilt trimmed.
+    android:
+      remove: [network]
+      add:    [egl, gles2, testlib]
+
+  # vulkan builds SDL's Vulkan support, which loads vulkan-1.dll or
+  # libvulkan.so when something asks for it and imports nothing from it, so it
+  # costs a target without Vulkan -- XP has none -- nothing but a request that
+  # fails. libusb is SDL_HIDAPI_LIBUSB, the raw USB controller path.
+  #
+  # The emulator's CMakeLists asks for sdl3[vulkan] on XP and Android and
+  # sdl3[vulkan,libusb] everywhere else, and both have to agree.
+  sdl3:
+    common: [vulkan, libusb]
+
+    # On Android the HID backend is the Java one under org/libsdl/app, which
+    # the APK carries itself. The port is not platform-gated, so asking for
+    # libusb there builds it for a target that never links it.
+    android:
+      remove: [libusb]
+
+    # libusb imports CancelIoEx and the condition variable API statically, all
+    # four of them Vista or later, and a static import of a function the system
+    # has not got stops the binary loading at all -- so the XP build died on
+    # startup naming CancelIoEx. Without it SDL keeps its native Windows HID
+    # backend, so the raw USB path goes and controller support stays.
+    xp:
+      remove: [libusb]
 
 # The ports the binary packages are built from, and the features they are built
 # with. The features have to be the ones VCPKG_DEPS in the emulator's top-level
@@ -180,7 +213,7 @@ dep-ports:
   # note in vcpkg-daily.ps1, which installs and upgrades these in the order
   # given.
   #
-  # qtbase is named bare: it is given the qt-features above for the triplet.
+  # qtbase and sdl3 are named bare: their features are in port-features above.
   #
   # curl and expat are the online updater's libraries: expat parses the
   # appcast and curl is its HTTP client where the OS's own is not used. The
@@ -211,7 +244,7 @@ dep-ports:
     - pthreads
     - 'curl[core,openssl]'
     - expat
-    - 'sdl3[vulkan,libusb]'
+    - sdl3
     - faudio
     - gettext-libintl
     - qtbase
@@ -245,16 +278,11 @@ dep-ports:
   # qtbase:<host> as a host dependency of qtbase:*-android and both moc and
   # androiddeployqt run on the build machine.
   #
-  # SDL3 drops its libusb feature here: on Android the HID backend is the Java
-  # one under org/libsdl/app, which the APK carries itself, and the feature
-  # only turns on SDL_HIDAPI_LIBUSB. The port is not platform-gated, so asking
-  # for it builds libusb for a target that never links it.
+  # add: the Android ports put in front of the common list.
   android:
-    add:   [vulkan]
-    specs:
-      sdl3: 'sdl3[vulkan]'
+    add: [vulkan]
 
-# The XP target, x86-mingw-static.
+# The XP target, x86-mingw-static. Its features are under port-features.
 #
 # skip: ports it never gets, whatever the rest of the list holds. Qt 6
 # requires Windows 10 1809 or later -- no version of it has ever run on XP --
@@ -263,18 +291,8 @@ dep-ports:
 # the problem announced itself: qtbase took icu among its default features, and
 # vcpkg's icu port cannot reach i686 from an x86_64 host. Every daily between
 # 2026-11-12 and 2026-11-17 failed on it.
-#
-# specs: SDL3 without libusb. libusb imports CancelIoEx and the condition
-# variable API statically, all four of them Vista or later, and a static import
-# of a function the system has not got stops the binary loading at all -- so
-# the XP build died on startup naming CancelIoEx. Without the feature SDL keeps
-# its native Windows HID backend, so the raw USB path goes and controller
-# support stays. The emulator's own CMakeLists drops it for the same triplet,
-# from VBAM_TARGET_WINXP, and both have to agree.
 xp:
   skip: [qtbase, qttools]
-  specs:
-    sdl3: 'sdl3[vulkan]'
 
 # Ports the Windows triplets other than XP's and the macOS ones never get: the
 # updater's HTTP client, which they have from wxWebRequest or the OS. See the
@@ -296,12 +314,16 @@ no-curl-ports: [curl]
 # the executables.
 host-dep-ports: ['glslang[tools]']
 
-# The overlay repo, on every platform: a path relative to the source/repos
-# directory, or an absolute one. VCPKG_OVERLAY_PORTS overrides it.
-overlay-ports: vcpkg-overlay
+# The overlay repos, each with a name for master-overlay-ports to refer to it
+# by and its directory: absolute, under ~, or relative to the directory this
+# file and the module are in. The first is the one the builds use, on every
+# platform; VCPKG_OVERLAY_PORTS overrides it.
+overlay-ports:
+  - name:           vcpkg-overlay
+    directory-path: ../vcpkg-overlay
 
 # Ports the overlay pins to a commit on an upstream branch, moved to that
-# branch's current commit by every daily (update-master-overlay-port).
+# branch's current commit by every daily (update-masteroverlayport).
 #
 # The update is made in a worktree of the overlay and built there on the
 # primary triplet before anything is pushed. A build that fails is handed to
@@ -310,7 +332,8 @@ overlay-ports: vcpkg-overlay
 # pins it had -- if it never does.
 #
 #   port        the overlay port's directory name.
-#   overlay     the overlay repo on disk, as for overlay-ports above.
+#   overlay     the name of the overlay-ports entry the port is in; the
+#               first when it is left out.
 #   upstream    the GitHub repository the port is built from.
 #   branch      the branch it follows.
 #   ref-var     the set() in portfile.cmake holding the commit, and

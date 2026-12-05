@@ -258,7 +258,7 @@ foreach ($entry in @(get-masteroverlayports)) {
     # Whatever goes wrong in the update, the builds behind it still run, from
     # the pins the overlay has.
     try {
-        $status = update-master-overlay-port $entry
+        $status = update-masteroverlayport $entry
     }
     catch {
         "WARNING: the $($entry.Port) master update stopped on: $($_ | out-string)"

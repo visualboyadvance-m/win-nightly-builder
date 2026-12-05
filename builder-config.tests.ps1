@@ -66,7 +66,7 @@ afterall {
 describe 'builder.yml' {
 
     it 'parses, and has every section the module reads' {
-        foreach ($key in 'triplets','android-triplets','primary-triplet','toolkits','qt-features',
+        foreach ($key in 'triplets','android-triplets','primary-triplet','msvc-toolkits','port-features',
                          'dep-ports','xp','no-curl-ports','host-dep-ports','overlay-ports',
                          'master-overlay-ports','port-fixer') {
             $script:config.contains($key) | should -betrue -because "$key is read by the module"
@@ -274,17 +274,54 @@ describe 'master-overlay-ports' {
         [regex]::match($header, $wx.VersionPattern).groups[1].value | should -be '3.9.0'
     }
 
-    it 'resolves a relative overlay against the repos directory and keeps an absolute one' {
-        $yml = (real_yml) -replace '(?m)^    overlay:    vcpkg-overlay$', '    overlay:    elsewhere/ports'
-        $l   = get-builderlists -config (read_yml $yml) -platform windows -arch x64
+    it 'finds the overlay beside the module, as ../vcpkg-overlay' {
+        $module_dir = split-path $script:vbam.path
 
-        $l.MASTER_OVERLAY_PORTS[0].Overlay | should -be (join-path (get-reposroot) 'elsewhere/ports')
+        (get-builderlists -config $script:config -platform windows -arch x64).OVERLAY_PORTS |
+            should -be ([IO.Path]::GetFullPath((join-path $module_dir '../vcpkg-overlay')))
+    }
 
+    it 'takes an absolute directory-path as it is' {
         $abs = [IO.Path]::GetFullPath($script:temp_dir)
-        $yml = (real_yml) -replace '(?m)^    overlay:    vcpkg-overlay$', "    overlay:    '$abs'"
-        $l   = get-builderlists -config (read_yml $yml) -platform windows -arch x64
+        $yml = (real_yml) -replace '(?m)^    directory-path: \.\./vcpkg-overlay$', "    directory-path: '$abs'"
 
-        $l.MASTER_OVERLAY_PORTS[0].Overlay | should -be $abs
+        (get-builderlists -config (read_yml $yml) -platform windows -arch x64).OVERLAY_PORTS | should -be $abs
+    }
+
+    it 'gives a master overlay port the overlay it names, the first by default' {
+        $yml = (real_yml) -replace '(?m)^overlay-ports:$', @"
+overlay-ports:
+  - name:           other
+    directory-path: /elsewhere/other
+"@
+        $l = get-builderlists -config (read_yml $yml) -platform windows -arch x64
+
+        # The first is what the builds use; wxwidgets names vcpkg-overlay.
+        $l.OVERLAY_PORTS | should -be '/elsewhere/other'
+        @($l.OVERLAYS.keys) | should -be @('other', 'vcpkg-overlay')
+        $l.MASTER_OVERLAY_PORTS[0].Overlay | should -be $l.OVERLAYS['vcpkg-overlay']
+
+        $yml = $yml -replace '(?m)^    overlay:    vcpkg-overlay$', ''
+        (get-builderlists -config (read_yml $yml) -platform windows -arch x64).MASTER_OVERLAY_PORTS[0].Overlay |
+            should -be '/elsewhere/other'
+    }
+
+    it 'rejects a master overlay port naming an overlay that is not there' {
+        $yml = (real_yml) -replace '(?m)^    overlay:    vcpkg-overlay$', '    overlay:    nowhere'
+
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } |
+            should -throw '*overlay names nowhere, which is not in overlay-ports*'
+    }
+
+    it 'rejects overlay-ports that is not a list of named directories' {
+        $yml = (real_yml) -replace '(?ms)^overlay-ports:.*?directory-path: \.\./vcpkg-overlay$', 'overlay-ports: ../vcpkg-overlay'
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } | should -throw '*overlay-ports has to be a list*'
+
+        $yml = (real_yml) -replace '(?m)^    directory-path: \.\./vcpkg-overlay$', ''
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } | should -throw '*overlay-ports`[0`] has no directory-path*'
+
+        $yml = (real_yml) -replace '(?m)^    directory-path: \.\./vcpkg-overlay$', "    directory-path: ../vcpkg-overlay`n  - name: vcpkg-overlay`n    directory-path: /x"
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } | should -throw '*names vcpkg-overlay twice*'
     }
 
     it 'takes the port fixer settings' {
@@ -442,13 +479,15 @@ describe 'local-build.yml' {
     }
 
     it 'merges mappings all the way down' {
-        write_local "qt-features:`n  android:`n    add: [egl]`n"
+        write_local "port-features:`n  qtbase:`n    android:`n      add: [egl]`n"
 
         $l = get-builderlists -config (read-builderconfig $script:base) -platform windows -arch x64
 
-        # android.add replaced, android.remove kept, the rest of qt-features kept.
+        # android.add replaced, android.remove kept, the rest of qtbase's kept,
+        # and sdl3's entry beside it.
         $l.ANDROID_QT_FEATURES | should -be (@($script:common_qt | ?{ $_ -ne 'network' }) + 'egl')
         $l.QT_FEATURES         | should -be (@($script:common_qt) + 'windeployqt')
+        $l.DEP_PORTS           | should -contain 'sdl3[vulkan,libusb]'
     }
 
     it 'replaces a list whole' {
@@ -497,7 +536,7 @@ describe 'local-build.yml' {
     }
 
     it 'is read by the module, from beside the builder.yml it loads' {
-        write_local "toolkits: [v142]`n"
+        write_local "msvc-toolkits: [v142]`n"
 
         $shell = (get-process -id $PID).path
         $out   = & $shell -noprofile -command "`$env:VBAM_BUILDER_CONFIG = '$($script:base)'; import-module '$($script:vbam.path)'; get-toolkits" 2>&1 | out-string
@@ -527,12 +566,100 @@ describe 'import-yamlmodule' {
 
         should -invoke -modulename vbam-builder install-setupmodules -times 1 -exactly
         $config | should -beoftype [System.Collections.Specialized.OrderedDictionary]
-        $config.contains('qt-features') | should -betrue
+        $config.contains('port-features') | should -betrue
     }
 
     it 'does not run setup when the module is there' {
         mock -modulename vbam-builder install-setupmodules { throw 'not expected' }
 
         & $script:vbam { read-configfile @args } (get-builderconfigpath) | should -beoftype [System.Collections.Specialized.OrderedDictionary]
+    }
+}
+
+describe 'port-features' {
+
+    it 'gives a port its common features plus the platform''s' {
+        $yml = (real_yml) -replace '(?m)^port-features:$', @"
+port-features:
+  faudio:
+    common: [a]
+    linux:  [b]
+"@ -replace '(?m)^    - faudio$', '    - faudio'
+
+        (get-builderlists -config (read_yml $yml) -platform linux -arch x64).DEP_PORTS   | should -contain 'faudio[a,b]'
+        (get-builderlists -config (read_yml $yml) -platform windows -arch x64).DEP_PORTS | should -contain 'faudio[a]'
+    }
+
+    it 'takes android''s from the common set and xp''s from the Windows set' {
+        $yml = (real_yml) -replace '(?m)^port-features:$', @"
+port-features:
+  faudio:
+    common:  [a, b]
+    windows: [w]
+    linux:   [l]
+    android:
+      remove: [b]
+      add:    [d]
+    xp:
+      remove: [a]
+      add:    [x]
+"@
+        $l = get-builderlists -config (read_yml $yml) -platform linux -arch x64
+
+        $l.ANDROID_DEP_PORTS     | should -contain 'faudio[a,d]'
+        $l.XP_SPECS['faudio']    | should -be 'faudio[b,w,x]'
+    }
+
+    it 'names a port bare when its features come to nothing' {
+        $yml = (real_yml) -replace '(?m)^port-features:$', @"
+port-features:
+  faudio:
+    common: [a]
+    android:
+      remove: [a]
+"@
+        (get-builderlists -config (read_yml $yml) -platform windows -arch x64).ANDROID_DEP_PORTS | should -contain 'faudio'
+    }
+
+    it 'applies to the platform lists and host-dep-ports too' {
+        $yml = (real_yml) -replace '(?m)^port-features:$', @"
+port-features:
+  glslang:
+    common: [tools, x]
+  vulkan:
+    common: [v]
+"@ -replace "host-dep-ports: \['glslang\[tools\]'\]", 'host-dep-ports: [glslang]'
+
+        $l = get-builderlists -config (read_yml $yml) -platform windows -arch x64
+
+        $l.HOST_DEP_PORTS | should -be @('glslang[tools,x]')
+        $l.DEP_PORTS[0]   | should -be 'vulkan[v]'
+    }
+
+    it 'rejects a port named with features of its own when port-features covers it' {
+        $yml = (real_yml) -replace '(?m)^    - sdl3$', "    - 'sdl3[vulkan]'"
+
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } |
+            should -throw '*name sdl3 bare in dep-ports.common*'
+    }
+
+    it 'rejects an unknown target' {
+        $yml = (real_yml) -replace '(?m)^    common: \[vulkan, libusb\]$', "    common: [vulkan, libusb]`n    win: [x]"
+
+        { read_yml $yml } | should -throw "*unknown key 'win' under port-features.sdl3*"
+    }
+
+    it 'rejects anything but remove and add for android and xp' {
+        $yml = (real_yml) -replace '(?m)^      remove: \[libusb\]$', '      drop: [libusb]'
+
+        { read_yml $yml } | should -throw "*unknown key 'drop' under port-features.sdl3.*"
+    }
+
+    it 'keeps the module''s Qt lists from qtbase''s entry' {
+        $l = get-builderlists -config $script:config -platform windows -arch x64
+
+        $l.COMMON_QT_FEATURES  | should -be $script:common_qt
+        $l.QT_FEATURES         | should -be (@($script:common_qt) + 'windeployqt')
+        $l.ANDROID_QT_FEATURES | should -be $script:android_qt
     }
 }

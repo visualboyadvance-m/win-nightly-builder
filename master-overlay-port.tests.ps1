@@ -2,7 +2,7 @@
 
 <#
 .SYNOPSIS
-    Pester tests for update-master-overlay-port and what it is built from.
+    Pester tests for update-masteroverlayport and what it is built from.
 
 .DESCRIPTION
     Run with ./run-tests.ps1, or on their own:
@@ -243,7 +243,7 @@ describe 'get-upstreamhead' {
     }
 }
 
-describe 'update-master-overlay-port' {
+describe 'update-masteroverlayport' {
 
     beforeeach {
         new_overlay
@@ -256,7 +256,7 @@ describe 'update-master-overlay-port' {
     }
 
     it 'publishes an update that builds' {
-        update-master-overlay-port $script:entry -triplet 'x64-windows-static' -fixer $script:fixer |
+        update-masteroverlayport $script:entry -triplet 'x64-windows-static' -fixer $script:fixer |
             should -be 'updated'
 
         $portfile = @(origin_file 'fakeport/portfile.cmake')
@@ -274,7 +274,7 @@ describe 'update-master-overlay-port' {
     }
 
     it 'tries it on the triplet given, with the spec builder.yml gives, in the worktree' {
-        update-master-overlay-port $script:entry -triplet 'x64-windows-static' -fixer $script:fixer | out-null
+        update-masteroverlayport $script:entry -triplet 'x64-windows-static' -fixer $script:fixer | out-null
 
         should -invoke -modulename vbam-builder test-overlayport -times 1 -exactly -parameterfilter {
             $port -eq 'fakeport' -and $triplet -eq 'x64-windows-static' -and $spec -eq 'fakeport[core]' -and
@@ -292,22 +292,35 @@ describe 'update-master-overlay-port' {
             result $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | out-null
+        update-masteroverlayport $script:entry -fixer $script:fixer | out-null
 
         $script:seen_in_worktree | should -be $script:new_sha
         $script:seen_in_checkout | should -be $script:old_sha
         $script:seen_on_origin   | should -be $script:old_sha
     }
 
+    it 'builds into the tree, so the daily finds the update installed' {
+        $script:builds = 0
+
+        mock -modulename vbam-builder test-overlayport { $script:builds++; result ($script:builds -gt 1) }
+        mock -modulename vbam-builder invoke-portfixer { $true }
+
+        update-masteroverlayport $script:entry -triplet x64-windows-static -fixer $script:fixer 6>$null | out-null
+
+        # Its own builds, the first and the one after the fix, all -intree.
+        should -invoke -modulename vbam-builder test-overlayport -times 2 -exactly -parameterfilter { $intree }
+        should -invoke -modulename vbam-builder test-overlayport -times 0 -exactly -parameterfilter { -not $intree }
+    }
+
     it 'brings the checkout up to the update once it is published' {
-        update-master-overlay-port $script:entry -fixer $script:fixer | out-null
+        update-masteroverlayport $script:entry -fixer $script:fixer | out-null
 
         & $script:vbam { get-cmakevar @args } @(gc (join-path $script:overlay 'fakeport/portfile.cmake')) 'FAKE_REF' |
             should -be $script:new_sha
     }
 
     it 'takes the worktree away afterwards' {
-        update-master-overlay-port $script:entry -fixer $script:fixer | out-null
+        update-masteroverlayport $script:entry -fixer $script:fixer | out-null
 
         test-path (join-path $env:TEMP 'mp-fakeport/overlay') | should -befalse
         @(g -C $script:overlay worktree list).count | should -be 1
@@ -316,7 +329,7 @@ describe 'update-master-overlay-port' {
     it 'does nothing when the port is already at the branch commit' {
         mock -modulename vbam-builder get-upstreamhead { $script:old_sha }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | should -be 'current'
+        update-masteroverlayport $script:entry -fixer $script:fixer | should -be 'current'
 
         @(origin_log).count | should -be 1
         should -invoke -modulename vbam-builder get-archivesha512 -times 0 -exactly
@@ -326,7 +339,7 @@ describe 'update-master-overlay-port' {
     it 'counts the version up when upstream gives the same one' {
         mock -modulename vbam-builder get-upstreamversion { '1.0.0' }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | out-null
+        update-masteroverlayport $script:entry -fixer $script:fixer | out-null
 
         (origin_file 'fakeport/vcpkg.json') -join "`n" | should -match '"version": "1.0.0-4"'
     }
@@ -334,13 +347,13 @@ describe 'update-master-overlay-port' {
     it 'keeps the version and counts up when none can be read' {
         mock -modulename vbam-builder get-upstreamversion { $null }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | out-null
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | out-null
 
         (origin_file 'fakeport/vcpkg.json') -join "`n" | should -match '"version": "1.0.0-4"'
     }
 
     it 'publishes without building when told not to test' {
-        update-master-overlay-port $script:entry -notest -fixer $script:fixer | should -be 'updated'
+        update-masteroverlayport $script:entry -notest -fixer $script:fixer | should -be 'updated'
 
         should -invoke -modulename vbam-builder test-overlayport -times 0 -exactly
         (origin_log)[0] | should -be 'fakeport: update master commit + bump ver'
@@ -350,7 +363,7 @@ describe 'update-master-overlay-port' {
         mock -modulename vbam-builder test-overlayport { result $false -deps_missing }
         mock -modulename vbam-builder invoke-portfixer { $true }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | should -be 'updated'
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | should -be 'updated'
 
         should -invoke -modulename vbam-builder invoke-portfixer -times 0 -exactly
         (origin_log)[0] | should -be 'fakeport: update master commit + bump ver'
@@ -373,7 +386,7 @@ describe 'update-master-overlay-port' {
             $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | should -be 'updated'
+        update-masteroverlayport $script:entry -fixer $script:fixer | should -be 'updated'
 
         (origin_log)[0..1] | should -be @('fakeport: fix the build', 'fakeport: update master commit + bump ver')
         should -invoke -modulename vbam-builder invoke-portfixer -times 1 -exactly -parameterfilter {
@@ -395,7 +408,7 @@ describe 'update-master-overlay-port' {
             $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | should -be 'updated'
+        update-masteroverlayport $script:entry -fixer $script:fixer | should -be 'updated'
 
         (origin_log)[0] | should -be 'fakeport: fix the build'
     }
@@ -410,7 +423,7 @@ describe 'update-master-overlay-port' {
             $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | should -be 'failed'
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | should -be 'failed'
 
         # Nothing published: origin is where it was.
         @(origin_log) | should -be @('fakeport at the old pins')
@@ -432,7 +445,7 @@ describe 'update-master-overlay-port' {
         mock -modulename vbam-builder test-overlayport { result $false }
         mock -modulename vbam-builder invoke-portfixer { $false }
 
-        update-master-overlay-port $script:entry -triplet x64-windows-static -fixer $script:fixer -warningvariable warnings 3>$null | out-null
+        update-masteroverlayport $script:entry -triplet x64-windows-static -fixer $script:fixer -warningvariable warnings 3>$null | out-null
 
         ($warnings -join "`n") | should -match 'does not build on x64-windows-static after 2 fix attempt'
         ($warnings -join "`n") | should -match 'master-update-failed/fakeport'
@@ -446,7 +459,7 @@ describe 'update-master-overlay-port' {
 
         mock -modulename vbam-builder invoke-portfixer { $true }
 
-        update-master-overlay-port $script:entry -fixer $absent 3>$null | should -be 'failed'
+        update-masteroverlayport $script:entry -fixer $absent 3>$null | should -be 'failed'
 
         should -invoke -modulename vbam-builder test-overlayport -times 1 -exactly
         should -invoke -modulename vbam-builder invoke-portfixer -times 0 -exactly
@@ -456,7 +469,7 @@ describe 'update-master-overlay-port' {
     it 'skips the update when a submodule cannot be resolved' {
         mock -modulename vbam-builder get-submodulesha { $null }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | should -be 'skipped'
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | should -be 'skipped'
 
         @(origin_log) | should -be @('fakeport at the old pins')
         should -invoke -modulename vbam-builder get-archivesha512 -times 0 -exactly
@@ -465,7 +478,7 @@ describe 'update-master-overlay-port' {
     it 'skips the update when an archive cannot be downloaded' {
         mock -modulename vbam-builder get-archivesha512 { $null }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | should -be 'skipped'
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | should -be 'skipped'
 
         @(origin_log) | should -be @('fakeport at the old pins')
         should -invoke -modulename vbam-builder test-overlayport -times 0 -exactly
@@ -474,7 +487,7 @@ describe 'update-master-overlay-port' {
     it 'skips the update when the branch cannot be resolved' {
         mock -modulename vbam-builder get-upstreamhead { $null }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | should -be 'skipped'
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | should -be 'skipped'
 
         @(origin_log) | should -be @('fakeport at the old pins')
     }
@@ -483,7 +496,7 @@ describe 'update-master-overlay-port' {
         $entry = $script:entry.psobject.copy()
         $entry.RefVar = 'NOT_THERE_REF'
 
-        update-master-overlay-port $entry -fixer $script:fixer 3>$null | should -be 'skipped'
+        update-masteroverlayport $entry -fixer $script:fixer 3>$null | should -be 'skipped'
 
         @(origin_log) | should -be @('fakeport at the old pins')
     }
@@ -501,7 +514,7 @@ describe 'update-master-overlay-port' {
             result $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | should -be 'updated'
+        update-masteroverlayport $script:entry -fixer $script:fixer | should -be 'updated'
 
         @(origin_log) | should -be @('fakeport: the other builder', 'fakeport at the old pins')
     }
@@ -518,7 +531,7 @@ describe 'update-master-overlay-port' {
             result $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | should -be 'updated'
+        update-masteroverlayport $script:entry -fixer $script:fixer | should -be 'updated'
 
         @(origin_log) | should -be @('fakeport: update master commit + bump ver', 'something else', 'fakeport at the old pins')
     }
@@ -536,7 +549,7 @@ describe 'update-master-overlay-port' {
             result $true
         }
 
-        update-master-overlay-port $script:entry -fixer $script:fixer 3>$null | should -be 'failed'
+        update-masteroverlayport $script:entry -fixer $script:fixer 3>$null | should -be 'failed'
 
         @(origin_log)[0] | should -be 'fakeport: somebody else'
     }
@@ -546,7 +559,7 @@ describe 'update-master-overlay-port' {
         g -C $script:overlay worktree add -q --detach $stale | out-null
         [IO.File]::WriteAllText((join-path $stale 'leftover'), 'x')
 
-        update-master-overlay-port $script:entry -fixer $script:fixer | should -be 'updated'
+        update-masteroverlayport $script:entry -fixer $script:fixer | should -be 'updated'
 
         (origin_log)[0] | should -be 'fakeport: update master commit + bump ver'
         @(g -C $script:origin ls-tree --name-only master) | should -not -contain 'leftover'
@@ -742,54 +755,155 @@ exit "`${FAKE_EXIT:-0}"
 
 describe 'test-overlayport' {
 
+    beforeall {
+        # A dry run's plan as vcpkg prints one, building the port alone or the
+        # port and what it needs.
+        $script:plan_port_only = @(
+            'Computing installation plan...'
+            'The following packages will be built and installed:'
+            '    fakeport[core]:x64-windows-static@1.0.0-3 -- C:\o\fakeport'
+            'Total install time: 0 ns'
+        )
+        $script:plan_with_deps = @(
+            'The following packages will be built and installed:'
+            '    fakeport[core]:x64-windows-static@1.0.0-3 -- C:\o\fakeport'
+            '  * expat:x64-windows-static@2.7.3'
+            '  * zlib:x64-windows-static@1.3.1'
+            'Additional packages (*) will be modified to complete this operation.'
+        )
+    }
+
     beforeeach {
         $script:saved_overlay_ports = $env:VCPKG_OVERLAY_PORTS
 
-        mock -modulename vbam-builder enter-buildenv { }
-        mock -modulename vbam-builder exit-buildenv  { }
+        # A path every platform takes: join-path refuses a drive that is not there.
+        $script:fake_vcpkg = join-path $script:root 'the-vcpkg'
+        mock -modulename vbam-builder enter-buildenv  { $env:VCPKG_ROOT = $script:fake_vcpkg; 'pull output' }
+        mock -modulename vbam-builder exit-buildenv   { }
         mock -modulename vbam-builder get-hosttriplet { 'x64-windows' }
+        mock -modulename vbam-builder lock-git        { 'the lock' }
+        mock -modulename vbam-builder unlock-git      { }
         mock -modulename vbam-builder new-testinstallroot { ni -it dir $to -force | out-null }
 
-        $script:work = join-path $script:root "work-$([guid]::NewGuid().tostring('n').substring(0, 8))"
+        $script:work  = join-path $script:root "work-$([guid]::NewGuid().tostring('n').substring(0, 8))"
+        $script:calls = [System.Collections.Generic.List[object]]::new()
     }
 
     aftereach {
         $env:VCPKG_OVERLAY_PORTS = $script:saved_overlay_ports
     }
 
-    it 'runs vcpkg build on the triplet, with trees of its own, from the overlay given' {
+    it 'dry-runs, then installs into a root of its own, from the overlay given' {
         mock -modulename vbam-builder invoke-vcpkg {
-            $script:vcpkg_args    = @($args)
-            $script:overlay_seen  = $env:VCPKG_OVERLAY_PORTS
-            'building...'
+            $script:calls.add(@($args))
+            $script:overlay_seen = $env:VCPKG_OVERLAY_PORTS
+            if ($args -contains '--dry-run') { $script:plan_port_only } else { 'building...' }
             $global:LASTEXITCODE = 0
         }
 
         $r = test-overlayport -port fakeport -overlay 'C:/the/overlay' -triplet x64-windows-static `
                  -spec 'fakeport[core]' -work_dir $script:work 6>$null
 
+        # One object back, whatever enter-buildenv printed on the way.
+        @($r).count    | should -be 1
         $r.Success     | should -betrue
         $r.DepsMissing | should -befalse
         $r.Spec        | should -be 'fakeport[core]'
         $r.BuildTrees  | should -be (join-path $script:work 'buildtrees/fakeport')
 
-        $script:vcpkg_args[0..3] | should -be @('build', 'fakeport[core]', '--triplet', 'x64-windows-static')
-        $script:vcpkg_args | should -contain "--x-install-root=$(join-path $script:work 'installed')"
-        $script:vcpkg_args | should -contain "--x-buildtrees-root=$(join-path $script:work 'buildtrees')"
-        $script:vcpkg_args | should -contain "--x-packages-root=$(join-path $script:work 'packages')"
+        $script:calls.count | should -be 2
+        $dry, $install = $script:calls
+
+        $dry | should -contain '--dry-run'
+
+        $install[0..3] | should -be @('install', 'fakeport[core]', '--triplet', 'x64-windows-static')
+        $install | should -contain "--x-install-root=$(join-path $script:work 'installed')"
+        $install | should -contain "--x-buildtrees-root=$(join-path $script:work 'buildtrees')"
+        $install | should -contain "--x-packages-root=$(join-path $script:work 'packages')"
+        $install | should -not -contain '--dry-run'
+
+        # Never --recurse, which would rebuild packages whose files are links
+        # into the tree.
+        $dry     | should -not -contain '--recurse'
+        $install | should -not -contain '--recurse'
+
         $script:overlay_seen | should -be 'C:/the/overlay'
 
         # Against an install root of its own, made from the tree's for the
-        # target and the host, without the port -- and gone afterwards.
+        # target and the host, without the port -- and gone afterwards. No
+        # lock: the tree is not touched.
         should -invoke -modulename vbam-builder new-testinstallroot -times 1 -exactly -parameterfilter {
             $to -eq (join-path $script:work 'installed') -and $port -eq 'fakeport' -and
             $triplet -eq 'x64-windows-static' -and "$triplets" -eq 'x64-windows-static x64-windows'
         }
         test-path (join-path $script:work 'installed') | should -befalse
+        should -invoke -modulename vbam-builder lock-git -times 0 -exactly
 
         should -invoke -modulename vbam-builder enter-buildenv -times 1 -exactly -parameterfilter {
             $triplet -eq 'x64-windows-static' -and $toolkit -eq ''
         }
+        should -invoke -modulename vbam-builder exit-buildenv -times 1 -exactly
+    }
+
+    it 'installs into the tree itself with -intree, the port taken out first, under the tree''s lock' {
+        mock -modulename vbam-builder invoke-vcpkg {
+            $script:calls.add(@($args))
+            if ($args -contains '--dry-run') { 'All requested packages are currently installed.' }
+            $global:LASTEXITCODE = 0
+        }
+
+        $r = test-overlayport -port fakeport -overlay 'C:/the/overlay' -triplet x64-windows-static `
+                 -spec 'fakeport[core]' -work_dir $script:work -intree 6>$null
+
+        $r.Success | should -betrue
+
+        $script:calls.count | should -be 3
+        $dry, $remove, $install = $script:calls
+
+        $dry     | should -contain '--dry-run'
+        $remove  | should -be @('remove', 'fakeport:x64-windows-static')
+        $install[0..3] | should -be @('install', 'fakeport[core]', '--triplet', 'x64-windows-static')
+
+        # The tree's own install root, and its build trees still apart.
+        @($script:calls | %{ $_ } | ?{ $_ -like '--x-install-root*' -or $_ -eq '--recurse' }) | should -benullorempty
+        $install | should -contain "--x-buildtrees-root=$(join-path $script:work 'buildtrees')"
+
+        should -invoke -modulename vbam-builder new-testinstallroot -times 0 -exactly
+        should -invoke -modulename vbam-builder lock-git -times 1 -exactly -parameterfilter {
+            $path -eq $script:fake_vcpkg -and $kind -eq 'inuse'
+        }
+        should -invoke -modulename vbam-builder unlock-git -times 1 -exactly -parameterfilter { $lock -eq 'the lock' }
+    }
+
+    it 'builds apart when the port cannot be taken out of the tree' {
+        # Something depends on it, so vcpkg remove without --recurse refuses,
+        # and an install over it would build nothing.
+        mock -modulename vbam-builder invoke-vcpkg {
+            $script:calls.add(@($args))
+            $global:LASTEXITCODE = $(if ($args[0] -eq 'remove') { 1 } else { 0 })
+        }
+
+        $r = test-overlayport -port fakeport -overlay 'C:/o' -triplet x64-windows-static `
+                 -work_dir $script:work -intree 6>$null
+
+        $r.Success | should -betrue
+        $script:calls[-1][0] | should -be 'install'
+        $script:calls[-1] | should -contain "--x-install-root=$(join-path $script:work 'installed')"
+
+        should -invoke -modulename vbam-builder new-testinstallroot -times 1 -exactly
+        should -invoke -modulename vbam-builder unlock-git -times 1 -exactly -parameterfilter { $lock -eq 'the lock' }
+    }
+
+    it 'lets the tree''s lock go when the build throws' {
+        mock -modulename vbam-builder invoke-vcpkg {
+            if ($args -contains '--dry-run') { $global:LASTEXITCODE = 0; return }
+            if ($args[0] -eq 'install') { throw 'vcpkg went away' }
+            $global:LASTEXITCODE = 0
+        }
+
+        { test-overlayport -port fakeport -overlay 'C:/o' -work_dir $script:work -intree 6>$null } | should -throw '*went away*'
+
+        should -invoke -modulename vbam-builder unlock-git -times 1 -exactly -parameterfilter { $lock -eq 'the lock' }
         should -invoke -modulename vbam-builder exit-buildenv -times 1 -exactly
     }
 
@@ -805,6 +919,7 @@ describe 'test-overlayport' {
 
     it 'reports a failed build, with vcpkg''s output in the log' {
         mock -modulename vbam-builder invoke-vcpkg {
+            if ($args -contains '--dry-run') { $script:plan_port_only; $global:LASTEXITCODE = 0; return }
             'error: building fakeport:x64-windows-static failed with: BUILD_FAILED'
             $global:LASTEXITCODE = 1
         }
@@ -816,27 +931,43 @@ describe 'test-overlayport' {
         gc $r.Log -raw | should -match 'BUILD_FAILED'
     }
 
-    it 'tells a build that could not start for missing dependencies apart' {
+    it 'does not build, or touch the tree, when the tree lacks what the port builds on' {
         mock -modulename vbam-builder invoke-vcpkg {
-            # vcpkg's own words, from a run against a triplet with nothing installed.
-            'Elapsed time to handle wxwidgets[core,default]:x64-windows-release: 101 userror: The build command requires all dependencies to be already installed.'
-            'The following dependencies are missing:'
-            '  expat[core]:x64-windows-release'
+            $script:calls.add(@($args))
+            $script:plan_with_deps
+            $global:LASTEXITCODE = 0
+        }
+
+        $r = test-overlayport -port fakeport -overlay 'C:/o' -work_dir $script:work -intree 6>$null
+
+        $r.Success     | should -befalse
+        $r.DepsMissing | should -betrue
+        $script:calls.count | should -be 1
+        gc $r.Log -raw | should -match 'zlib:x64-windows-static'
+    }
+
+    it 'hands a plan that fails on the port itself to the build, as the port''s problem' {
+        # A broken port fails the dry run too; that is for the fixer, not a
+        # missing dependency.
+        mock -modulename vbam-builder invoke-vcpkg {
+            $script:calls.add(@($args))
+            'error: fakeport/vcpkg.json: mismatched type'
             $global:LASTEXITCODE = 1
         }
 
         $r = test-overlayport -port fakeport -overlay 'C:/o' -work_dir $script:work 6>$null
 
         $r.Success     | should -befalse
-        $r.DepsMissing | should -betrue
+        $r.DepsMissing | should -befalse
+        $script:calls.count | should -be 2
     }
 
     it 'takes the spec from the triplet''s port list when none is given' {
-        mock -modulename vbam-builder invoke-vcpkg { $script:vcpkg_args = @($args); $global:LASTEXITCODE = 0 }
+        mock -modulename vbam-builder invoke-vcpkg { $script:calls.add(@($args)); $global:LASTEXITCODE = 0 }
 
         test-overlayport -port wxwidgets -overlay 'C:/o' -triplet x64-windows-static -work_dir $script:work 6>$null | out-null
 
-        $script:vcpkg_args[1] | should -be 'wxwidgets[core]'
+        $script:calls[-1][1] | should -be 'wxwidgets[core]'
     }
 
     it 'clears what an earlier build left' {
@@ -861,6 +992,33 @@ describe 'test-overlayport' {
         & $script:vbam { $script:updated_toolkits[''] } | should -betrue
 
         & $script:vbam { $script:updated_toolkits.clear() }
+    }
+}
+
+describe 'get-plannedbuilds' {
+
+    it 'names what will be built, features and versions aside' {
+        & $script:vbam { get-plannedbuilds @args } @(
+            'The following packages are already installed:'
+            '    zlib:x64-windows-static@1.3.1'
+            'The following packages will be built and installed:'
+            '    wxwidgets[core]:x64-windows-static@3.9.0-4#18 -- C:\o\wxwidgets'
+            '  * expat:x64-windows-static@2.7.3'
+            '  * vcpkg-cmake:x64-windows@2024-04-23'
+            'Additional packages (*) will be modified to complete this operation.'
+        ) | should -be @('wxwidgets', 'expat', 'vcpkg-cmake')
+    }
+
+    it 'takes the section for rebuilds as well' {
+        & $script:vbam { get-plannedbuilds @args } @(
+            'The following packages will be rebuilt and installed:'
+            '    tiff[core]:x64-windows-static@4.7.2'
+        ) | should -be @('tiff')
+    }
+
+    it 'gives nothing for a plan with nothing to build' {
+        @(& $script:vbam { get-plannedbuilds @args } @('All requested packages are currently installed.')).count |
+            should -be 0
     }
 }
 
