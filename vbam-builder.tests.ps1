@@ -1205,11 +1205,11 @@ describe 'get-depports' {
         # triplet could not be used by anything that runs there.
         $xp = port_names (get-depports 'x86-mingw-static')
 
-        foreach ($port in (get-xpskipports)) { $xp | should -not -contain $port }
+        foreach ($port in (get-skipports xp)) { $xp | should -not -contain $port }
     }
 
     it 'keeps the Qt ports everywhere else' {
-        foreach ($port in (get-xpskipports)) {
+        foreach ($port in (get-skipports xp)) {
             port_names (get-depports 'x64-windows-static') | should -contain $port
             port_names (get-depports 'x64-mingw-static')   | should -contain $port
         }
@@ -1271,11 +1271,11 @@ describe 'get-depports' {
         # (and curl, which the XP triplet has and the others do not)
         $xp = @($xp | ?{ $_ -notlike 'curl*' })
 
-        $xp.Count | should -be ($full.Count - @(get-xpskipports).Count)
+        $xp.Count | should -be ($full.Count - @(get-skipports xp).Count)
 
         @($xp | ?{ $_ -notlike 'sdl3*' }) |
             should -be @($full | ?{ $_ -notlike 'sdl3*' -and
-                                    ($_ -replace '\[[^\]]+\]', '') -notin (get-xpskipports) })
+                                    ($_ -replace '\[[^\]]+\]', '') -notin (get-skipports xp) })
     }
 
     it 'leaves icu out of every list' {
@@ -1302,7 +1302,7 @@ describe 'get-depports' {
         # source for want of a package to restore.
         #
         # x86-mingw-static was in this list and is not any more: it is the XP
-        # target, and Qt 6 starts at Windows 10 1809. See $XP_SKIP_PORTS.
+        # target, and Qt 6 starts at Windows 10 1809. See skip-ports in builder.yml.
         foreach ($t in @('x64-windows', 'x64-windows-static', 'x64-mingw-static')) {
             $ports = port_names (get-depports $t)
 

@@ -81,6 +81,21 @@ primary-triplet:
 msvc-toolkits:
   - v143
 
+# Triplets that are built differently, by name, each a list of regexes matched
+# against the triplet: a triplet is in every target one of whose patterns it
+# matches. port-features and skip-ports say what is different about each.
+# android needs no entry: it is the cross target, every *-android triplet, with
+# a port list of its own under dep-ports.
+targets:
+  # Windows XP: x86-mingw-static, the only triplet that targets it.
+  xp: ['^x86-mingw']
+
+  # Where the updater downloads through the OS rather than libcurl: wxSparkle
+  # uses wxWebRequest, which is WinHTTP on Windows and NSURLSession on macOS.
+  # Every Windows triplet but XP's, whose WinHTTP stops at TLS 1.0, and macOS.
+  # Android and Linux have no such client and keep curl.
+  os-http: ['-windows', '^(x64|arm64)-mingw', '-osx$']
+
 # The features of the ports whose features differ by target. A port named here
 # is named bare in dep-ports, and gets
 #
@@ -92,7 +107,7 @@ msvc-toolkits:
 #              can only be asked for where it applies --
 #   android    remove: and add: on the common set, never on a platform's: what
 #              the host adds for its own desktop is no use in an APK, and
-#   xp         remove: and add: on the Windows set, for x86-mingw-static.
+#   <target>   remove: and add: on the platform's set, for a target above.
 #
 # A port whose features are the same everywhere carries them in dep-ports,
 # as 'curl[core,openssl]' does.
@@ -220,7 +235,7 @@ dep-ports:
   # emulator names expat for every target and curl only for the XP triplet,
   # Android and Linux: on the other Windows triplets and on macOS wxSparkle
   # downloads through wxWebRequest or the OS itself (WinHTTP, NSURLSession),
-  # and get-depports takes curl back out of their lists; see no-curl-ports.
+  # and get-depports takes curl back out of their lists; see skip-ports.
   # What a triplet stops asking for is removed from the trees and the server
   # by the orphan pass in vcpkg-daily.ps1 -- curl, and the openssl that came
   # in under it.
@@ -282,22 +297,20 @@ dep-ports:
   android:
     add: [vulkan]
 
-# The XP target, x86-mingw-static. Its features are under port-features.
-#
-# skip: ports it never gets, whatever the rest of the list holds. Qt 6
-# requires Windows 10 1809 or later -- no version of it has ever run on XP --
-# so a Qt package built for this triplet could not be used by anything, and
-# that alone is the reason for it. It could not be built either, which is how
-# the problem announced itself: qtbase took icu among its default features, and
-# vcpkg's icu port cannot reach i686 from an x86_64 host. Every daily between
-# 2026-11-12 and 2026-11-17 failed on it.
-xp:
-  skip: [qtbase, qttools]
+# The ports a target's triplets never get, whatever the lists above hold, by
+# target -- one of targets, or android.
+skip-ports:
+  # Qt 6 requires Windows 10 1809 or later -- no version of it has ever run on
+  # XP -- so a Qt package built for this triplet could not be used by anything,
+  # and that alone is the reason for it. It could not be built either, which is
+  # how the problem announced itself: qtbase took icu among its default
+  # features, and vcpkg's icu port cannot reach i686 from an x86_64 host. Every
+  # daily between 2026-11-12 and 2026-11-17 failed on it.
+  xp: [qtbase, qttools]
 
-# Ports the Windows triplets other than XP's and the macOS ones never get: the
-# updater's HTTP client, which they have from wxWebRequest or the OS. See the
-# note on curl under dep-ports.
-no-curl-ports: [curl]
+  # The updater's HTTP client, which these have from the OS. See the note on
+  # curl under dep-ports.
+  os-http: [curl]
 
 # Build tooling, wanted on the machine doing the building and nowhere else.
 # glslang[tools] is the glslangValidator and spirv-remap executables. The

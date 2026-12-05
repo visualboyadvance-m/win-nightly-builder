@@ -89,16 +89,14 @@ function install-setupmodules {
 # typo, and a typo in a list's name would otherwise be the list quietly
 # missing.
 $BUILDER_CONFIG_KEYS = @{
-    ''                       = 'triplets','android-triplets','primary-triplet','msvc-toolkits','port-features',
-                               'dep-ports','xp','no-curl-ports','host-dep-ports','overlay-ports',
+    ''                       = 'triplets','android-triplets','primary-triplet','msvc-toolkits','targets',
+                               'port-features','dep-ports','skip-ports','host-dep-ports','overlay-ports',
                                'master-overlay-ports','port-fixer'
     'triplets'               = 'windows','linux','macos'
     'primary-triplet'        = 'windows','linux','macos'
-    'port-features[]'        = 'common','windows','linux','macos','android','xp'
     'port-features[].target' = 'remove','add'
     'dep-ports'              = 'common','windows','linux','macos','android'
     'dep-ports.android'      = 'add'
-    'xp'                     = 'skip'
     'overlay-ports[]'        = 'name','directory-path'
     'master-overlay-ports[]' = 'port','overlay','upstream','branch','ref-var','sha512-var',
                                'submodules','version','spec'
@@ -117,8 +115,8 @@ function assert-configkeys($map, [string]$where, [string]$kind = $where, [string
         throw "${file}: $(if ($where) { $where } else { 'the file' }) has to be a mapping"
     }
 
-    # Any key at all, only the shape checked: a mapping of port names.
-    if ($kind -eq '__ports__') { return }
+    # Any key at all, only the shape checked: a mapping of names.
+    if ($kind -eq '__any__') { return }
 
     $allowed = $script:BUILDER_CONFIG_KEYS[$kind]
 
@@ -222,22 +220,27 @@ function read-configfile([string]$path) {
 
     assert-configkeys $config '' '' $file
 
-    foreach ($section in 'triplets','primary-triplet','dep-ports','xp','port-fixer') {
+    foreach ($section in 'triplets','primary-triplet','dep-ports','port-fixer') {
         assert-configkeys (get-configvalue $config $section) $section $section $file
     }
 
     assert-configkeys (get-configvalue $config 'dep-ports','android') 'dep-ports.android' 'dep-ports.android' $file
 
-    # A mapping of port names, each a mapping of targets, android and xp each
-    # a remove and an add.
+    # targets and skip-ports are mappings of names the file makes up, and so
+    # is port-features, by port; each port's entry is common and the
+    # platforms, and a remove and an add for each target. Which target names
+    # there are is known only once a local-build.yml is merged in, so
+    # get-builderlists checks those.
+    foreach ($section in 'targets','skip-ports','port-features') {
+        assert-configkeys (get-configvalue $config $section) $section '__any__' $file
+    }
+
     $port_features = get-configvalue $config 'port-features'
 
-    assert-configkeys $port_features 'port-features' '__ports__' $file
-
     foreach ($name in @(if ($port_features) { $port_features.keys })) {
-        assert-configkeys $port_features[$name] "port-features.$name" 'port-features[]' $file
+        assert-configkeys $port_features[$name] "port-features.$name" '__any__' $file
 
-        foreach ($target in 'android','xp') {
+        foreach ($target in @($port_features[$name].keys | ?{ $_ -notin 'common','windows','linux','macos' })) {
             assert-configkeys (get-configvalue $port_features $name,$target) "port-features.$name.$target" 'port-features[].target' $file
         }
     }
@@ -306,12 +309,19 @@ function get-builderlists {
 
     $lists = [ordered]@{}
 
-    # Each port-features entry's feature list for the desktop -- common, then
-    # this platform's additions -- for Android, from the common set and never a
-    # platform's, and for XP, from the Windows set.
+    # The targets, a name to the triplet patterns it covers. android is built
+    # in, the cross target with a port list of its own.
+    $lists.TARGETS = get-targetconfig (get-configvalue $config 'targets')
+
+    # Each port-features entry's features: for the desktop, common and then
+    # this platform's additions; for Android, the common set with its remove
+    # and add, never a platform's; for any other target, the platform's set
+    # with that target's remove and add.
     $desktop = @{}
     $android = @{}
-    $xp      = @{}
+    $per_target = @{}
+
+    foreach ($t in @($lists.TARGETS.keys)) { $per_target[$t] = @{} }
 
     $port_features = get-configvalue $config 'port-features'
 
@@ -325,10 +335,18 @@ function get-builderlists {
         $android[$name] = @($common | ?{ $_ -notin $remove }) +
                           @(get-configlist (get-configvalue $port_features $name,'android','add') "$where.android.add")
 
-        $windows = @($common) + @(get-configlist (get-configvalue $port_features $name,'windows') "$where.windows")
-        $remove  = @(get-configlist (get-configvalue $port_features $name,'xp','remove') "$where.xp.remove")
-        $xp[$name] = @($windows | ?{ $_ -notin $remove }) +
-                     @(get-configlist (get-configvalue $port_features $name,'xp','add') "$where.xp.add")
+        foreach ($key in @($port_features[$name].keys)) {
+            if ($key -in 'common','windows','linux','macos','android') { continue }
+
+            if (-not $lists.TARGETS.contains($key)) {
+                throw ("builder.yml: unknown key '$key' under $where; expected common, windows, linux, " +
+                       "macos, android or a target: $(@($lists.TARGETS.keys) -join ', ')")
+            }
+
+            $remove = @(get-configlist (get-configvalue $port_features $name,$key,'remove') "$where.$key.remove")
+            $per_target[$key][$name] = @($desktop[$name] | ?{ $_ -notin $remove }) +
+                                       @(get-configlist (get-configvalue $port_features $name,$key,'add') "$where.$key.add")
+        }
     }
 
     # A list's entries with the features port-features gives them. A port it
@@ -366,11 +384,17 @@ function get-builderlists {
     $lists.HOST_DEP_PORTS = @(& $with_features @(get-configlist (get-configvalue $config 'host-dep-ports') 'host-dep-ports') `
                                   $desktop 'host-dep-ports')
 
-    # The specs get-depports swaps into the XP list, a port name to its spec.
-    $lists.XP_SPECS = @{}
+    # The specs get-depports swaps in for a target's triplets, a target to a
+    # port name to its spec.
+    $lists.TARGET_SPECS = @{}
 
-    foreach ($name in @($xp.keys)) {
-        $lists.XP_SPECS[$name] = $(if (@($xp[$name])) { "$name[$(@($xp[$name]) -join ',')]" } else { $name })
+    foreach ($t in @($per_target.keys)) {
+        $lists.TARGET_SPECS[$t] = @{}
+
+        foreach ($name in @($per_target[$t].keys)) {
+            $features = @($per_target[$t][$name])
+            $lists.TARGET_SPECS[$t][$name] = $(if ($features) { "$name[$($features -join ',')]" } else { $name })
+        }
     }
 
     # Qt's, which the module has always kept on their own.
@@ -378,8 +402,18 @@ function get-builderlists {
     $lists.QT_FEATURES         = @($desktop['qtbase'])
     $lists.ANDROID_QT_FEATURES = @($android['qtbase'])
 
-    $lists.XP_SKIP_PORTS = @(get-configlist (get-configvalue $config 'xp','skip') 'xp.skip')
-    $lists.NO_CURL_PORTS = @(get-configlist (get-configvalue $config 'no-curl-ports') 'no-curl-ports')
+    # The ports each target's triplets go without, a target to port names.
+    $lists.SKIP_PORTS = @{}
+
+    $skip = get-configvalue $config 'skip-ports'
+
+    foreach ($t in @(if ($skip) { $skip.keys })) {
+        if ($t -ne 'android' -and -not $lists.TARGETS.contains($t)) {
+            throw "builder.yml: skip-ports names $t, which is not android or a target: $(@($lists.TARGETS.keys) -join ', ')"
+        }
+
+        $lists.SKIP_PORTS[$t] = @(get-configlist $skip[$t] "skip-ports.$t")
+    }
 
     $lists.DEP_PORT_NAMES         = @($lists.DEP_PORTS)         -replace '\[[^\]]+\]',''
     $lists.ANDROID_DEP_PORT_NAMES = @($lists.ANDROID_DEP_PORTS) -replace '\[[^\]]+\]',''
@@ -435,6 +469,40 @@ function get-builderlists {
     }
 
     $lists
+}
+
+# targets, as an ordered name -> triplet patterns, each pattern checked.
+function get-targetconfig($targets) {
+    $checked = [ordered]@{}
+
+    foreach ($name in @(if ($targets) { $targets.keys })) {
+        if ($name -eq 'android') {
+            throw 'builder.yml: android is a target already, the cross target; give targets another name'
+        }
+
+        $patterns = @(get-configlist $targets[$name] "targets.$name")
+
+        if (-not $patterns) { throw "builder.yml: targets.$name names no triplets" }
+
+        foreach ($pattern in $patterns) {
+            try   { [void][regex]::new($pattern) }
+            catch { throw "builder.yml: targets.$name has $pattern, which is not a valid regex: $($_.exception.message)" }
+        }
+
+        $checked[$name] = $patterns
+    }
+
+    $checked
+}
+
+# The targets a triplet is in, in builder.yml's order: android for an Android
+# triplet, and every target one of whose patterns it matches.
+function get-triplettargets([alias('t')][string]$triplet) {
+    if ($triplet -match '-android$') { 'android' }
+
+    foreach ($name in @($script:TARGETS.keys)) {
+        if (@($script:TARGETS[$name] | ?{ $triplet -match $_ })) { $name }
+    }
 }
 
 # overlay-ports, as an ordered name -> directory, the directories resolved.
@@ -1674,33 +1742,32 @@ function resolve-triplets {
 }
 
 # The port list a triplet wants: Android takes the cross list, everything else
-# the host's own, the XP target the host's own with builder.yml's xp changes --
-# no libusb, no Qt -- and the other Windows triplets and macOS the host's own
-# without curl. Callers pass the triplet object or its name. Why each of those
-# is what it is, is in builder.yml.
+# the host's own, and then each target the triplet is in -- see targets in
+# builder.yml -- swaps in its features and takes out its skip-ports: XP
+# without libusb or Qt, the Windows triplets other than XP's and macOS without
+# curl. Callers pass the triplet object or its name. Why each of those is what
+# it is, is in builder.yml.
 #
 # The XP list has to agree with the emulator's own CMakeLists, which drops the
 # same things for the same triplet, from VBAM_TARGET_WINXP: this list is what
 # the builder pre-builds and publishes, and that one is what a build asks vcpkg
 # for.
 function get-depports([alias('t')][string]$triplet = '') {
-    if ($triplet -match '-android$') { return $script:ANDROID_DEP_PORTS }
+    $ports = $(if ($triplet -match '-android$') { $script:ANDROID_DEP_PORTS } else { $script:DEP_PORTS })
 
-    if ($triplet -match '^x86-mingw') {
-	$ports = set-portspecs $script:DEP_PORTS $script:XP_SPECS
+    foreach ($target in @(get-triplettargets $triplet)) {
+        if ($script:TARGET_SPECS.contains($target)) {
+            $ports = set-portspecs $ports $script:TARGET_SPECS[$target]
+        }
 
-	# Matched on the port name alone: the list holds names, and an entry here
-	# may carry a feature set -- qtbase does -- which would never equal one.
-	return @($ports | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:XP_SKIP_PORTS })
+        # Matched on the port name alone: the list holds specs, and an entry
+        # may carry a feature set -- qtbase does -- which would never equal one.
+        if ($script:SKIP_PORTS[$target]) {
+            $ports = @($ports | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:SKIP_PORTS[$target] })
+        }
     }
 
-    # The other Windows triplets and macOS have no curl: the updater downloads
-    # through wxWebRequest or the OS there. See no-curl-ports in builder.yml.
-    if ($triplet -match '-(windows|mingw|osx)') {
-	return @($script:DEP_PORTS | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:NO_CURL_PORTS })
-    }
-
-    $script:DEP_PORTS
+    @($ports)
 }
 
 # The host tooling a triplet wants: $HOST_DEP_PORTS for a triplet that can host
@@ -3600,7 +3667,8 @@ function get-lowdiskgb         { $script:LOW_DISK_GB }
 function get-qtfeatures        { $script:QT_FEATURES }
 function get-commonqtfeatures  { $script:COMMON_QT_FEATURES }
 function get-androidqtfeatures { $script:ANDROID_QT_FEATURES }
-function get-xpskipports       { $script:XP_SKIP_PORTS }
+function get-skipports([string]$target) { @($script:SKIP_PORTS[$target]) }
+function get-targets           { $script:TARGETS }
 function get-portnames         { $script:DEP_PORT_NAMES }
 function get-androidportnames  { $script:ANDROID_DEP_PORT_NAMES }
 function get-allportnames      { $script:ALL_DEP_PORT_NAMES }
@@ -3666,7 +3734,7 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              get-root,get-reposroot,get-triplets,get-androidtriplets,get-buildhosts, `
 		              get-toolkits,get-overlayports,get-overlays,get-lowdiskgb, `
 		              get-qtfeatures,get-commonqtfeatures,get-androidqtfeatures, `
-		              get-xpskipports,get-portnames,get-androidportnames,get-allportnames, `
+		              get-skipports,get-targets,get-triplettargets,get-portnames,get-androidportnames,get-allportnames, `
 		              get-hosttools,get-hosttoolnames,get-primarytriplet,get-masteroverlayports, `
 		              get-portfixer,get-builderconfigpath,get-builderlists,read-builderconfig, `
 		              get-builderplatform,get-builderarch,update-masteroverlayport,test-overlayport, `

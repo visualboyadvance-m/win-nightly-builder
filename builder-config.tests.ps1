@@ -67,7 +67,7 @@ describe 'builder.yml' {
 
     it 'parses, and has every section the module reads' {
         foreach ($key in 'triplets','android-triplets','primary-triplet','msvc-toolkits','port-features',
-                         'dep-ports','xp','no-curl-ports','host-dep-ports','overlay-ports',
+                         'targets','dep-ports','skip-ports','host-dep-ports','overlay-ports',
                          'master-overlay-ports','port-fixer') {
             $script:config.contains($key) | should -betrue -because "$key is read by the module"
         }
@@ -192,10 +192,10 @@ describe 'get-builderlists: the lists match what the module had' {
 
             $l.COMMON_QT_FEATURES | should -be $script:common_qt
             $l.HOST_DEP_PORTS     | should -be @('glslang[tools]')
-            $l.XP_SKIP_PORTS      | should -be @('qtbase','qttools')
-            $l.NO_CURL_PORTS      | should -be @('curl')
+            $l.SKIP_PORTS['xp']      | should -be @('qtbase','qttools')
+            $l.SKIP_PORTS['os-http'] | should -be @('curl')
             $l.TOOLKITS           | should -be @('v143')
-            $l.XP_SPECS['sdl3']   | should -be 'sdl3[vulkan]'
+            $l.TARGET_SPECS['xp']['sdl3'] | should -be 'sdl3[vulkan]'
         }
 
         it 'names every port once in the name lists' {
@@ -590,7 +590,7 @@ port-features:
         (get-builderlists -config (read_yml $yml) -platform windows -arch x64).DEP_PORTS | should -contain 'faudio[a]'
     }
 
-    it 'takes android''s from the common set and xp''s from the Windows set' {
+    it 'takes android''s from the common set and a target''s from the platform''s set' {
         $yml = (real_yml) -replace '(?m)^port-features:$', @"
 port-features:
   faudio:
@@ -604,10 +604,10 @@ port-features:
       remove: [a]
       add:    [x]
 "@
-        $l = get-builderlists -config (read_yml $yml) -platform linux -arch x64
+        $l = get-builderlists -config (read_yml $yml) -platform windows -arch x64
 
-        $l.ANDROID_DEP_PORTS     | should -contain 'faudio[a,d]'
-        $l.XP_SPECS['faudio']    | should -be 'faudio[b,w,x]'
+        $l.ANDROID_DEP_PORTS              | should -contain 'faudio[a,d]'
+        $l.TARGET_SPECS['xp']['faudio']   | should -be 'faudio[b,w,x]'
     }
 
     it 'names a port bare when its features come to nothing' {
@@ -643,10 +643,11 @@ port-features:
             should -throw '*name sdl3 bare in dep-ports.common*'
     }
 
-    it 'rejects an unknown target' {
-        $yml = (real_yml) -replace '(?m)^    common: \[vulkan, libusb\]$', "    common: [vulkan, libusb]`n    win: [x]"
+    it 'rejects a target that targets does not name' {
+        $yml = (real_yml) -replace '(?m)^    common: \[vulkan, libusb\]$', "    common: [vulkan, libusb]`n    win:`n      add: [x]"
 
-        { read_yml $yml } | should -throw "*unknown key 'win' under port-features.sdl3*"
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } |
+            should -throw "*unknown key 'win' under port-features.sdl3*a target: xp, os-http*"
     }
 
     it 'rejects anything but remove and add for android and xp' {
@@ -661,5 +662,80 @@ port-features:
         $l.COMMON_QT_FEATURES  | should -be $script:common_qt
         $l.QT_FEATURES         | should -be (@($script:common_qt) + 'windeployqt')
         $l.ANDROID_QT_FEATURES | should -be $script:android_qt
+    }
+}
+
+describe 'targets and skip-ports' {
+
+    it 'puts each triplet in its targets, in the file''s order' {
+        get-triplettargets 'x86-mingw-static'     | should -be @('xp')
+        get-triplettargets 'x64-mingw-static'     | should -be @('os-http')
+        get-triplettargets 'arm64-windows-static' | should -be @('os-http')
+        get-triplettargets 'x64-osx'              | should -be @('os-http')
+        get-triplettargets 'arm64-android'        | should -be @('android')
+        @(get-triplettargets 'x64-linux').count   | should -be 0
+    }
+
+    it 'gives every triplet the list the module hard-coded before' {
+        # XP: libusb and Qt out, curl in. The other Windows triplets and
+        # macOS: curl out. Linux and Android: curl in.
+        $xp = @(get-depports 'x86-mingw-static')
+        $xp | should -contain 'sdl3[vulkan]'
+        $xp | should -contain 'curl[core,openssl]'
+        @($xp -replace '\[[^\]]+\]','') | should -not -contain 'qtbase'
+
+        foreach ($t in 'x64-mingw-static','x64-windows','arm64-windows-static','x64-osx') {
+            @((get-depports $t) -replace '\[[^\]]+\]','') | should -not -contain 'curl' -because $t
+            get-depports $t | should -contain 'sdl3[vulkan,libusb]' -because $t
+        }
+
+        foreach ($t in 'x64-linux','arm64-android') {
+            get-depports $t | should -contain 'curl[core,openssl]' -because $t
+        }
+    }
+
+    it 'takes a target of the file''s own, with its features and its skips' {
+        $yml = (real_yml) -replace '(?m)^targets:$', "targets:`n  riscv: ['^riscv64-']" `
+                          -replace '(?m)^skip-ports:$', "skip-ports:`n  riscv: [lua]" `
+                          -replace '(?m)^    common: \[vulkan, libusb\]$', "    common: [vulkan, libusb]`n    riscv:`n      remove: [vulkan]"
+
+        $l = get-builderlists -config (read_yml $yml) -platform linux -arch x64
+
+        @($l.TARGETS.keys)              | should -be @('riscv', 'xp', 'os-http')
+        $l.SKIP_PORTS['riscv']          | should -be @('lua')
+        $l.TARGET_SPECS['riscv']['sdl3'] | should -be 'sdl3[libusb]'
+    }
+
+    it 'takes skip-ports for android' {
+        $yml = (real_yml) -replace '(?m)^skip-ports:$', "skip-ports:`n  android: [lua]"
+
+        (get-builderlists -config (read_yml $yml) -platform linux -arch x64).SKIP_PORTS['android'] | should -be @('lua')
+    }
+
+    it 'rejects skip-ports for a target that is not there' {
+        $yml = (real_yml) -replace '(?m)^skip-ports:$', "skip-ports:`n  nowhere: [lua]"
+
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } |
+            should -throw '*skip-ports names nowhere, which is not android or a target*'
+    }
+
+    it 'rejects a target named android' {
+        $yml = (real_yml) -replace '(?m)^targets:$', "targets:`n  android: ['-android']"
+
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } |
+            should -throw '*android is a target already*'
+    }
+
+    it 'rejects a target with no triplets, or a pattern that is not a regex' {
+        $yml = (real_yml) -replace '(?m)^targets:$', "targets:`n  empty: []"
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } | should -throw '*targets.empty names no triplets*'
+
+        $yml = (real_yml) -replace '(?m)^targets:$', "targets:`n  broken: ['(x']"
+        { get-builderlists -config (read_yml $yml) -platform windows -arch x64 } | should -throw '*targets.broken has (x, which is not a valid regex*'
+    }
+
+    it 'rejects targets or skip-ports that are not mappings' {
+        { read_yml ((real_yml) -replace '(?ms)^skip-ports:.*?(?=^# Build tooling)', "skip-ports: [curl]`n`n") } |
+            should -throw '*skip-ports has to be a mapping*'
     }
 }
