@@ -1,86 +1,268 @@
-# One-time settings for a builder VM, the ones the tasks rely on but do not
-# make for themselves. Run elevated, once, after installing Windows, then run
-# the register-*.ps1 scripts. Safe to run again: everything here sets a value
-# rather than adding to one.
+# One-time setup for a builder, the things the scheduled jobs rely on but do not
+# do for themselves. Run once after installing the machine; safe to run again,
+# since everything here checks or sets a value rather than adding to one.
 #
-# A reboot afterwards picks up the page file.
+#     ./setup.ps1            everything this platform needs
+#     ./setup.ps1 -modules   only the PowerShell modules
+#
+# On every platform it installs the PowerShell modules the scripts need and
+# registers the jobs that keep the builder itself up to date. On Windows it
+# also makes the VM settings the tasks rely on, and asks for elevation to do
+# so; a reboot afterwards picks up the page file.
+#
+# It does not register the nightly or the vcpkg daily. Which of those a machine
+# runs, and with which triplets, is a choice made per machine -- see
+# register-nightly-task.ps1 and its -intel and -arm64 variants, and
+# register-vcpkg-task.ps1 -- and registering one where another already runs
+# makes two builds race for one checkout.
+#
+# vbam-builder.psm1 runs `setup.ps1 -modules` by itself when it is loaded
+# without the YAML module, so a builder that predates builder.yml installs it
+# on its next run.
+
+param(
+    [switch]$modules
+)
 
 $erroractionpreference = 'stop'
+$progresspreference    = 'silentlycontinue'
 
-$admin = ([security.principal.windowsprincipal][security.principal.windowsidentity]::getcurrent()).isinrole(
-    [security.principal.windowsbuiltinrole]::administrator)
-
-if (-not $admin) { throw 'setup.ps1 must be run elevated.' }
-
-# 8 GB fixed page file. Parallel builds (cl.exe, LTO links, Qt's moc and rcc
-# all at once) run out of commit before they run out of RAM, and a
-# system-managed file grows too late to help.
-'Page file: 8192 MB fixed on C:'
-
-$cs = get-ciminstance win32_computersystem
-if ($cs.automaticmanagedpagefile) {
-    set-ciminstance -inputobject $cs -property @{ automaticmanagedpagefile = $false }
+# Windows PowerShell does not have OS automatic variables.
+if (-not (test-path variable:global:iswindows)) {
+    $global:IsWindows = $true
+    $global:IsLinux   = $false
+    $global:IsMacOS   = $false
 }
 
-$pf = get-ciminstance win32_pagefilesetting -filter "name='C:\\pagefile.sys'"
-if (-not $pf) {
-    $pf = new-ciminstance -classname win32_pagefilesetting -property @{ name = 'C:\pagefile.sys' }
+# ── elevation ────────────────────────────────────────────────────────
+#
+# On Windows the whole of this runs elevated, in Windows PowerShell.
+#
+# Elevated because the VM settings and the module installs both write to the
+# machine. Windows PowerShell because that is what the scheduled tasks run:
+# it reads its modules from C:\Program Files\WindowsPowerShell\Modules, which
+# pwsh reads as well, while a module pwsh installs for all users goes under
+# C:\Program Files\PowerShell, which Windows PowerShell never looks in. So
+# installing from Windows PowerShell is the one way both editions see the same
+# modules.
+#
+# Anywhere else only the module install is elevated, through sudo: the jobs
+# are the user's own -- systemd user units, the user's crontab -- and setting
+# them up as root would set them up for root.
+
+if ($iswindows) {
+    $admin = ([security.principal.windowsprincipal][security.principal.windowsidentity]::getcurrent()).isinrole(
+        [security.principal.windowsbuiltinrole]::administrator)
+
+    if (-not $admin -or $PSVersionTable.PSEdition -eq 'Core') {
+        $winps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+        $arguments = @('-noprofile', '-executionpolicy', 'bypass', '-file', $PSCommandPath)
+
+        if ($modules) { $arguments += '-modules' }
+
+        # pwsh's module directories, which Windows PowerShell would otherwise
+        # inherit and try to load PowerShellGet out of: see the note on the
+        # same thing in vcpkg-daily.ps1. An elevated start gets a fresh
+        # environment and does not need this; a direct one does.
+        $saved_path = $env:PSModulePath
+
+        $env:PSModulePath = @($env:PSModulePath -split ';' | ?{
+            $_ -and $_ -notmatch '\\PowerShell\\(\d[^\\]*\\)?Modules\\?$' -and
+                    $_ -notmatch '\\microsoft\.powershell_[^\\]+\\Modules\\?$'
+        }) -join ';'
+
+        try {
+            if ($admin) {
+                & $winps @arguments
+                $code = $lastexitcode
+            }
+            else {
+                "Asking for elevation to run $PSCommandPath$(if ($modules) { ' -modules' })."
+
+                # start-process joins its arguments with spaces and quotes
+                # none of them, so the path is quoted here; the call above
+                # passes each argument as it is.
+                $quoted = @($arguments | %{ if ($_ -match '\s') { "`"$_`"" } else { $_ } })
+
+                $proc = start-process $winps -argumentlist $quoted -verb runas -wait -passthru
+                $code = $proc.ExitCode
+            }
+        }
+        finally {
+            $env:PSModulePath = $saved_path
+        }
+
+        if ($code -ne 0) { throw "setup.ps1 failed in Windows PowerShell (exit code $code)." }
+
+        return
+    }
+
+    # Started directly in Windows PowerShell from a pwsh prompt the process has
+    # pwsh's module path, which the filter above is for. Apply it here too.
+    $env:PSModulePath = @($env:PSModulePath -split ';' | ?{
+        $_ -and $_ -notmatch '\\PowerShell\\(\d[^\\]*\\)?Modules\\?$' -and
+                $_ -notmatch '\\microsoft\.powershell_[^\\]+\\Modules\\?$'
+    }) -join ';'
 }
-set-ciminstance -inputobject $pf -property @{ initialsize = [uint32]8192; maximumsize = [uint32]8192 }
 
-# No lock screen and no locking. The VM logs on by itself (autologon) and is
-# reached over RDP and ssh; a lock only gets in the way of the console.
-'Lock screen: off'
+# ── PowerShell modules ───────────────────────────────────────────────
+#
+# powershell-yaml is how vbam-builder.psm1 reads builder.yml, on every
+# platform. ThreadJob is what the daily packs and uploads with: built into
+# pwsh, a gallery module for Windows PowerShell, which is what the Windows
+# tasks run. It ships under two names; the daily takes either.
 
-$k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
-ni $k -force -ea ignore > $null
-sp $k NoLockScreen 1 -type dword
+function get-missingmodules {
+    @(
+        if (-not (get-module -listavailable powershell-yaml)) { 'powershell-yaml' }
 
-sp 'HKCU:\Control Panel\Desktop' ScreenSaveActive    '0'
-sp 'HKCU:\Control Panel\Desktop' ScreenSaverIsSecure '0'
+        if ($PSVersionTable.PSEdition -ne 'Core' -and
+            -not (get-module -listavailable microsoft.powershell.threadjob, threadjob)) {
+            'Microsoft.PowerShell.ThreadJob'
+        }
+    )
+}
 
-powercfg /setacvalueindex SCHEME_CURRENT SUB_NONE CONSOLELOCK 0
-powercfg /setdcvalueindex SCHEME_CURRENT SUB_NONE CONSOLELOCK 0
-powercfg /setactive SCHEME_CURRENT
+function install-gallerymodules([string[]]$names, [string]$scope) {
+    if ($PSVersionTable.PSEdition -ne 'Core') {
+        # The gallery refuses anything older than TLS 1.2, which Windows
+        # PowerShell does not offer unless asked; and PowerShellGet 1.0 cannot
+        # install anything until it has the NuGet provider, which it would
+        # otherwise stop to ask about.
+        [net.servicepointmanager]::securityprotocol = `
+            [net.servicepointmanager]::securityprotocol -bor [net.securityprotocoltype]::tls12
 
-# Task history. Off by default, and without it a task's past runs are only its
-# last result: there is no telling when a run started, ended, or was killed.
-'Task Scheduler history: on, 50 MB'
+        if (-not (get-packageprovider -listavailable nuget -ea ignore | ?{ $_.version -ge [version]'2.8.5.201' })) {
+            install-packageprovider nuget -minimumversion 2.8.5.201 -scope $scope -force | out-null
+        }
+    }
 
-wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true /ms:52428800
+    foreach ($name in $names) {
+        "Installing the PowerShell module $name for $(if ($scope -eq 'AllUsers') { 'all users' } else { 'this user' })."
 
-# Windows restarts for updates whenever one is ready, which took down the vcpkg
-# daily on 2026-11-23. With autologon someone is always logged on, so this stops
-# those restarts entirely; register-weekly-reboot.ps1 registers the task that
-# does them instead, when nothing is building.
-'Windows Update: no automatic restarts while logged on'
+        if (get-command install-module -ea ignore) {
+            install-module $name -repository psgallery -scope $scope -force
+        }
+        else {
+            install-psresource $name -repository psgallery -scope $scope -trustrepository
+        }
+    }
+}
 
-$k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
-ni $k -force -ea ignore > $null
-sp $k NoAutoRebootWithLoggedOnUsers 1 -type dword
+$missing = get-missingmodules
 
-# Defender scans every file opened or written, and a build opens and writes a
-# great many: the vcpkg trees, the nightly checkout, and the mingw toolchains'
-# headers. Downloads into vcpkg/downloads are no longer scanned, but vcpkg
-# rejects any whose SHA512 differs from the one the port records.
-'Defender: excluding C:\source\repos and C:\msys64'
-
-add-mppreference -exclusionpath 'C:\source\repos', 'C:\msys64'
-
-# WSL ends the distro about 15 seconds after the last wsl.exe client exits,
-# systemd and lingering or not, and a tmux server started over ssh goes with it
-# when the ssh session closes. Never idle out the distro or the VM.
-'WSL: no idle timeout'
-
-$wslconfig = "$env:USERPROFILE/.wslconfig"
-
-if (test-path $wslconfig) {
-    "  $wslconfig exists, leaving it alone; it should have:"
-    "    [general] instanceIdleTimeout=-1"
-    "    [wsl2]    vmIdleTimeout=-1"
+if (-not $missing) {
+    'PowerShell modules: all installed.'
+}
+elseif ($iswindows -or "$(id -u)" -eq '0') {
+    install-gallerymodules $missing 'AllUsers'
 }
 else {
-    @'
+    # sudo for all users, asking for a password when there is someone to ask;
+    # a job with no terminal gets -n, which fails at once rather than waiting.
+    # Failing that, for this user alone, which needs no elevation and is all
+    # the builder's own jobs need.
+    $installed = $false
+
+    if (get-command sudo -ea ignore) {
+        $sudo_args = @()
+
+        if ([console]::isinputredirected) { $sudo_args += '-n' }
+
+        $sudo_args += (get-process -id $PID).path, '-noprofile', '-file', $PSCommandPath, '-modules'
+
+        "Asking sudo to install $($missing -join ', ') for all users."
+
+        & sudo @sudo_args
+
+        $installed = $lastexitcode -eq 0 -and -not (get-missingmodules)
+    }
+
+    if (-not $installed) {
+        install-gallerymodules (get-missingmodules) 'CurrentUser'
+    }
+}
+
+$still_missing = get-missingmodules
+
+if ($still_missing) { throw "Could not install the PowerShell module(s): $($still_missing -join ', ')." }
+
+if ($modules) { return }
+
+# ── Windows VM settings ──────────────────────────────────────────────
+
+if ($iswindows) {
+    # 8 GB fixed page file. Parallel builds (cl.exe, LTO links, Qt's moc and rcc
+    # all at once) run out of commit before they run out of RAM, and a
+    # system-managed file grows too late to help.
+    'Page file: 8192 MB fixed on C:'
+
+    $cs = get-ciminstance win32_computersystem
+    if ($cs.automaticmanagedpagefile) {
+        set-ciminstance -inputobject $cs -property @{ automaticmanagedpagefile = $false }
+    }
+
+    $pf = get-ciminstance win32_pagefilesetting -filter "name='C:\\pagefile.sys'"
+    if (-not $pf) {
+        $pf = new-ciminstance -classname win32_pagefilesetting -property @{ name = 'C:\pagefile.sys' }
+    }
+    set-ciminstance -inputobject $pf -property @{ initialsize = [uint32]8192; maximumsize = [uint32]8192 }
+
+    # No lock screen and no locking. The VM logs on by itself (autologon) and is
+    # reached over RDP and ssh; a lock only gets in the way of the console.
+    'Lock screen: off'
+
+    $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
+    ni $k -force -ea ignore > $null
+    sp $k NoLockScreen 1 -type dword
+
+    sp 'HKCU:\Control Panel\Desktop' ScreenSaveActive    '0'
+    sp 'HKCU:\Control Panel\Desktop' ScreenSaverIsSecure '0'
+
+    powercfg /setacvalueindex SCHEME_CURRENT SUB_NONE CONSOLELOCK 0
+    powercfg /setdcvalueindex SCHEME_CURRENT SUB_NONE CONSOLELOCK 0
+    powercfg /setactive SCHEME_CURRENT
+
+    # Task history. Off by default, and without it a task's past runs are only
+    # its last result: there is no telling when a run started, ended, or was
+    # killed.
+    'Task Scheduler history: on, 50 MB'
+
+    wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true /ms:52428800
+
+    # Windows restarts for updates whenever one is ready, which took down the
+    # vcpkg daily on 2026-11-23. With autologon someone is always logged on, so
+    # this stops those restarts entirely; register-weekly-reboot.ps1 registers
+    # the task that does them instead, when nothing is building.
+    'Windows Update: no automatic restarts while logged on'
+
+    $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
+    ni $k -force -ea ignore > $null
+    sp $k NoAutoRebootWithLoggedOnUsers 1 -type dword
+
+    # Defender scans every file opened or written, and a build opens and writes
+    # a great many: the vcpkg trees, the nightly checkout, and the mingw
+    # toolchains' headers. Downloads into vcpkg/downloads are no longer scanned,
+    # but vcpkg rejects any whose SHA512 differs from the one the port records.
+    'Defender: excluding C:\source\repos and C:\msys64'
+
+    add-mppreference -exclusionpath 'C:\source\repos', 'C:\msys64'
+
+    # WSL ends the distro about 15 seconds after the last wsl.exe client exits,
+    # systemd and lingering or not, and a tmux server started over ssh goes with
+    # it when the ssh session closes. Never idle out the distro or the VM.
+    'WSL: no idle timeout'
+
+    $wslconfig = "$env:USERPROFILE/.wslconfig"
+
+    if (test-path $wslconfig) {
+        "  $wslconfig exists, leaving it alone; it should have:"
+        "    [general] instanceIdleTimeout=-1"
+        "    [wsl2]    vmIdleTimeout=-1"
+    }
+    else {
+        @'
 [general]
 # Keep the distro running when the last wsl.exe client exits, so that a tmux
 # server started over ssh survives the ssh session.
@@ -90,6 +272,68 @@ instanceIdleTimeout=-1
 # And keep the VM running when no distro is.
 vmIdleTimeout=-1
 '@ | set-content -encoding ascii $wslconfig
+    }
 }
 
-'DONE! Reboot to apply the page file.'
+# ── jobs ─────────────────────────────────────────────────────────────
+#
+# Everything but the nightly and the daily; see the top of this file.
+#
+# On Windows, scheduled tasks, each registered by its own script. MSYS2, scoop,
+# winget and Visual Studio exist only there, and the weekly reboot is there
+# because Windows Update's restarts are turned off above. Elsewhere the only
+# job is the hourly pull of the checkouts: a systemd user timer on Linux, from
+# the units in systemd/, and a crontab line on macOS running the .sh wrapper,
+# which sets up the environment cron does not.
+
+if ($iswindows) {
+    foreach ($script in 'register-update-repos-task.ps1', 'register-msys2-update-task.ps1',
+                        'register-update-scoop.ps1', 'register-update-winget.ps1',
+                        'register-update-vs.ps1', 'register-weekly-reboot.ps1') {
+        & (join-path $PSScriptRoot $script)
+    }
+}
+elseif ($islinux) {
+    $unit_dir = join-path $env:HOME '.config/systemd/user'
+
+    ni -it dir $unit_dir -force -ea ignore | out-null
+
+    foreach ($unit in 'vbam-update-repos.service', 'vbam-update-repos.timer') {
+        copy-item (join-path $PSScriptRoot "systemd/$unit") $unit_dir -force
+    }
+
+    systemctl --user daemon-reload
+    systemctl --user enable --now vbam-update-repos.timer
+
+    if ($lastexitcode -ne 0) { throw 'Could not enable vbam-update-repos.timer.' }
+
+    "Timer 'vbam-update-repos.timer' enabled to run hourly."
+
+    # A user's units stop when the user's last session ends, unless the user
+    # lingers; a builder nobody is logged in to has to.
+    if ("$(loginctl show-user $env:USER -p Linger --value 2>$null)" -ne 'yes') {
+        loginctl enable-linger $env:USER
+
+        if ($lastexitcode -ne 0) {
+            write-warning "could not enable lingering for $env:USER; the timer runs only while $env:USER is logged in"
+        }
+    }
+}
+elseif ($ismacos) {
+    $job = "0 * * * * $(join-path $PSScriptRoot 'update-repos.sh')"
+
+    $crontab = @(crontab -l 2>$null | ?{ $_ -ne $null })
+
+    if ($crontab -contains $job) {
+        "crontab: already runs update-repos.sh hourly."
+    }
+    else {
+        @($crontab) + @($job) | crontab -
+
+        if ($lastexitcode -ne 0) { throw 'Could not add update-repos.sh to the crontab.' }
+
+        "crontab: update-repos.sh added, to run hourly."
+    }
+}
+
+if ($iswindows) { 'DONE! Reboot to apply the page file.' } else { 'DONE!' }
