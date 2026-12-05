@@ -1,0 +1,368 @@
+# What the builder builds, read by vbam-builder.psm1 when it loads.
+#
+# The lists that used to be hard-coded at the top of the module live here, with
+# the reasons for what is in them. How they are combined -- which triplet gets
+# which list, the XP and Android adjustments -- is still the module's, in
+# get-builderlists, and the notes on that are there.
+#
+# Parsed with the powershell-yaml module, which setup.ps1 installs; the module
+# runs setup.ps1 -modules by itself when it finds it missing. Every list keeps
+# its order: the daily installs and upgrades ports in the order given.
+#
+# Quote a port spec that carries features, 'liblzma[tools]'. On a line of its
+# own an unquoted one happens to parse, but inside a [ ] list it is a syntax
+# error, and quoting them all keeps the two forms the same.
+#
+# An unknown key is an error rather than something ignored, so a typo here
+# stops the run that loads it instead of quietly dropping a list.
+#
+# A builder that needs something different keeps it in local-build.yml, next to
+# this file and never committed, holding only what it changes. Its mappings are
+# merged into this file's key by key, all the way down; a list or a value it
+# gives replaces the one here whole. So this, on one machine:
+#
+#     primary-triplet:
+#       windows: x64-windows
+#     port-fixer:
+#       model: opus
+#
+# changes those two values and nothing else, while a local triplets.windows
+# list would be that machine's whole list of Windows triplets.
+
+# The triplets each platform builds, in the order the daily builds them --
+# though resolve-triplets always moves the host triplet first.
+#
+# Linux is native only: vcpkg's linux triplets name a target architecture but
+# no toolchain, so building the other one would need a cross compiler and a
+# full sysroot. The module keeps whichever of these matches the host's
+# architecture.
+triplets:
+  windows:
+    - x86-mingw-static
+    - x64-mingw-static
+    - x64-windows
+    - x64-windows-static
+    - x86-windows
+    - x86-windows-static
+    - arm64-windows
+    - arm64-windows-static
+  linux:
+    - x64-linux
+    - arm64-linux
+  macos:
+    - x64-osx
+    - arm64-osx
+
+# One per APK published on https://nightly.visualboyadvance-m.org/ --
+# visualboyadvance-m-{arm64,arm,x86_64,x86,riscv64}.apk. These are cross
+# builds, only set up on Linux and macOS, and they roughly double the work, so
+# they are opt-in via --android rather than part of the triplets above.
+android-triplets:
+  - arm64-android
+  - arm-neon-android
+  - x64-android
+  - x86-android
+  - riscv64-android
+
+# The triplet a change to a master overlay port is tried on before it is
+# published (see master-overlay-ports below): the one whose build matters
+# most. One that this host does not build -- x64-linux on an arm64 Linux
+# builder -- falls back to the host triplet.
+primary-triplet:
+  windows: x64-windows-static
+  linux:   x64-linux
+  macos:   arm64-osx
+
+# The toolkits beside the default one. Each gets a vcpkg tree of its own next to
+# the default checkout -- v143 installs into vcpkg-v143 beside it -- so this is
+# also the list get-vcpkgtrees builds the lock set from, and the two must not
+# be able to disagree about what trees exist.
+toolkits:
+  - v143
+
+# What the emulator links out of Qt, named outright instead of taking vcpkg's
+# default feature set. `core` is the token that turns the defaults off; every
+# other name here has to earn its place.
+#
+# src/qt/CMakeLists.txt asks find_package for Core, Gui, Widgets, OpenGL,
+# OpenGLWidgets, Network and PrintSupport; src/wx wants Core, Gui, Widgets,
+# PrintSupport and, under ENABLE_GLES, OpenGLWidgets. PrintSupport has no
+# feature of its own -- it arrives with widgets -- and OpenGLWidgets arrives
+# with opengl. freetype, harfbuzz, png and jpeg are what draws that GUI's text
+# and icons; pcre2, doubleconversion, thread and async-io are QtCore's own.
+#
+# What is deliberately not here, each checked against the source first:
+#
+#   sql, sql-sqlite, sql-psql  the emulator opens no database. sql-psql is also
+#                              how libpq got into the graph, and libpq does not
+#                              compile under the clang the mingw triplets use:
+#                              PostgreSQL maps sigsetjmp onto __builtin_setjmp,
+#                              whose void** argument clang 16 and later reject
+#                              outright rather than warn about.
+#   testlib                    Qt6::Test appears in one comment and nowhere else.
+#   concurrent, dnslookup      no QtConcurrent, QFuture or QDnsLookup anywhere.
+#   sessionmanager             no QSessionManager. Linux takes it anyway, under
+#                              xcb-sm, which asks for it by name.
+#   openssl, brotli            the only sockets are the plain QTcpSocket of the
+#                              GDB remote and the link cable. No TLS, no
+#                              QNetworkAccessManager, so nothing to decompress.
+#   zstd                       nothing compresses a resource with it.
+#   icu                        a very large port Qt wants for collation that
+#                              nothing here asks for -- and the one that cannot
+#                              cross-build to i686 at all; see xp below.
+#
+# The qtbase entry in dep-ports takes these as its feature set; name it bare
+# there.
+qt-features:
+  common: [core, gui, widgets, opengl, network, thread, freetype, harfbuzz,
+           png, jpeg, pcre2, doubleconversion, async-io]
+
+  # The platform's own additions. vcpkg rejects a feature whose platform
+  # expression excludes the triplet, so each of these can only be asked for
+  # where it applies. windeployqt is what puts the Qt DLLs beside the
+  # executable; the X11 and fontconfig set is how Qt opens a window on Linux
+  # at all, and leaving it out builds a Qt that cannot.
+  windows: [windeployqt]
+  linux:   [dbus, egl, fontconfig, xcb, xcb-sm, xcb-xlib, xrender]
+  macos:   []
+
+  # Android starts from common, never from a platform's additions: those are
+  # whatever the running host added for its own desktop -- windeployqt on
+  # Windows, the X11 and fontconfig set on Linux -- and Android wants none of
+  # it. Taking the wrong one asked an Android Qt for xcb, and for egl twice.
+  #
+  # This target draws through GLES rather than desktop GL, so it wants egl and
+  # gles2; it links no QTcpSocket, so network goes. concurrent is left unnamed
+  # although the Android build has it: the port asks for
+  # qtbase[concurrent,thread] of itself on this platform, so naming it would
+  # only repeat the port.
+  #
+  # testlib is here although the emulator links no QTest: wxQt does. Its CMake
+  # asks find_package for Qt6 Test, which wxUIActionSimulator is built on, and
+  # the wxwidgets port does not declare a qtbase dependency to say so.
+  # Trimming testlib out of the Android set made wxwidgets fail on every
+  # Android triplet whose Qt was rebuilt trimmed.
+  android:
+    remove: [network]
+    add:    [egl, gles2, testlib]
+
+# The ports the binary packages are built from, and the features they are built
+# with. The features have to be the ones VCPKG_DEPS in the emulator's top-level
+# CMakeLists.txt asks for: nothing in a package's name records which features
+# went into it, so a consumer that asks for one this list did not build gets a
+# package silently short of it, and one that asks for a port whose defaults
+# this list turned off ([core]) rebuilds it from source to add them. Ports
+# named here and not there are the other way round -- extra features on things
+# wxWidgets only pulls in transitively -- and cost the consumer nothing.
+#
+# Nothing is named here merely to keep it upgraded. x264, x265 and openssl
+# were, and tiff and vulkan-headers on Linux: vcpkg upgrade rebuilds the
+# packages it is given and their dependents, never their already-installed
+# dependencies, so a port that only ever arrived transitively stayed at
+# whatever version first got installed -- x265 sat at 4.1 while the overlay was
+# at 4.3, and each overlay bump rebuilt ffmpeg against the stale copy.
+# vcpkg-daily.ps1 now takes every out-of-date package out before it builds
+# anything (see remove-stalepackages), and install --recurse brings a missing
+# dependency back at the current version, so they come back current unnamed --
+# and are packaged and published all the same, the packing step taking
+# everything installed rather than the names on this list.
+dep-ports:
+  # qtbase and qttools are what ENABLE_QT adds to VCPKG_DEPS -- the Qt 6
+  # frontend's whole dependency, with qttools there for lrelease and lupdate --
+  # and qttools is named bare because that is how the emulator asks for it.
+  # They were built for the Android triplets alone until 2026-11-12, wxQt being
+  # the wx backend there, which left every desktop triplet with no package to
+  # restore: a build with ENABLE_QT=ON found no Qt for its triplet and compiled
+  # one from source before it could start.
+  #
+  # They go ahead of wxwidgets rather than at the end because the Android list
+  # is built from this one and wx links Qt on that target; see the ordering
+  # note in vcpkg-daily.ps1, which installs and upgrades these in the order
+  # given.
+  #
+  # qtbase is named bare: it is given the qt-features above for the triplet.
+  #
+  # curl and expat are the online updater's libraries: expat parses the
+  # appcast and curl is its HTTP client where the OS's own is not used. The
+  # emulator names expat for every target and curl only for the XP triplet,
+  # Android and Linux: on the other Windows triplets and on macOS wxSparkle
+  # downloads through wxWebRequest or the OS itself (WinHTTP, NSURLSession),
+  # and get-depports takes curl back out of their lists; see no-curl-ports.
+  # What a triplet stops asking for is removed from the trees and the server
+  # by the orphan pass in vcpkg-daily.ps1 -- curl, and the openssl that came
+  # in under it.
+  #
+  # curl asks for [core,openssl]: one TLS backend, rather than a backend added
+  # to the port's defaults. Naming a feature does not displace them, and
+  # curl's default feature is ssl, which resolves to sspi -- schannel -- on
+  # Windows, so curl[openssl] had compiled both backends into every Windows
+  # package and left curl's own ordering to pick between them. core turns the
+  # defaults off.
+  #
+  # OpenSSL is also what the XP triplet needs, the one that cannot take
+  # schannel at all: XP's stops at TLS 1.0 and SHA-1 certificates, so a curl
+  # built on it reaches nothing on today's web. OpenSSL brings its own TLS, and
+  # wxSparkle gives it the CA certificates it embeds.
+  common:
+    - zlib
+    - bzip2
+    - 'liblzma[tools]'
+    - lua
+    - pthreads
+    - 'curl[core,openssl]'
+    - expat
+    - 'sdl3[vulkan,libusb]'
+    - faudio
+    - gettext-libintl
+    - qtbase
+    - qttools
+    - nanosvg
+    - 'wxwidgets[core]'
+    - openal-soft
+    - 'ffmpeg[x264,x265]'
+
+  # Each platform's own ports, put in front of the common list in the order
+  # given.
+  #
+  # On Linux vulkan-headers is not named although the loader needs a matching
+  # one -- 1.4.357 headers under a 1.4.363 loader fail its CMake -- for the
+  # reason the note above gives.
+  windows: [vulkan]
+  linux:   [vulkan, 'vulkan-loader[wayland,xlib,xcb]', 'gtk3[wayland]']
+  macos:   [vulkan-headers, moltenvk]
+
+  # Android is a cross target, not a host, and built from the common list: the
+  # desktop pieces a platform adds above are not merely useless in an APK but
+  # unbuildable. Both gtk3 and vulkan-loader declare `supports: !android`, and
+  # asking for them anyway -- which --allow-unsupported does -- drags the whole
+  # X11 stack behind them for a triplet that has no X server. The vulkan port
+  # is fine: it gates the loader on !android by itself, leaving the headers,
+  # which is all the NDK needs.
+  #
+  # Qt is in the common list, for the desktop Qt frontend, and Android takes it
+  # from there -- wxQt is still the wx backend on this target, and the target's
+  # copy is still what gets the *host* Qt built, since vcpkg records
+  # qtbase:<host> as a host dependency of qtbase:*-android and both moc and
+  # androiddeployqt run on the build machine.
+  #
+  # SDL3 drops its libusb feature here: on Android the HID backend is the Java
+  # one under org/libsdl/app, which the APK carries itself, and the feature
+  # only turns on SDL_HIDAPI_LIBUSB. The port is not platform-gated, so asking
+  # for it builds libusb for a target that never links it.
+  android:
+    add:   [vulkan]
+    specs:
+      sdl3: 'sdl3[vulkan]'
+
+# The XP target, x86-mingw-static.
+#
+# skip: ports it never gets, whatever the rest of the list holds. Qt 6
+# requires Windows 10 1809 or later -- no version of it has ever run on XP --
+# so a Qt package built for this triplet could not be used by anything, and
+# that alone is the reason for it. It could not be built either, which is how
+# the problem announced itself: qtbase took icu among its default features, and
+# vcpkg's icu port cannot reach i686 from an x86_64 host. Every daily between
+# 2026-11-12 and 2026-11-17 failed on it.
+#
+# specs: SDL3 without libusb. libusb imports CancelIoEx and the condition
+# variable API statically, all four of them Vista or later, and a static import
+# of a function the system has not got stops the binary loading at all -- so
+# the XP build died on startup naming CancelIoEx. Without the feature SDL keeps
+# its native Windows HID backend, so the raw USB path goes and controller
+# support stays. The emulator's own CMakeLists drops it for the same triplet,
+# from VBAM_TARGET_WINXP, and both have to agree.
+xp:
+  skip: [qtbase, qttools]
+  specs:
+    sdl3: 'sdl3[vulkan]'
+
+# Ports the Windows triplets other than XP's and the macOS ones never get: the
+# updater's HTTP client, which they have from wxWebRequest or the OS. See the
+# note on curl under dep-ports.
+no-curl-ports: [curl]
+
+# Build tooling, wanted on the machine doing the building and nowhere else.
+# glslang[tools] is the glslangValidator and spirv-remap executables. The
+# emulator's shaders are compiled during its build, by a binary that has to run
+# on the build machine, so what a cross target wants is the *host* copy -- a
+# target-architecture build of it is a compiler the builder cannot run, and on
+# Android a shader compiler shipped in an APK that nothing would execute.
+# Naming it here is what gets it built and published for every host triplet the
+# platform defines, so a consumer restoring the packages finds the tools sitting
+# there instead of compiling glslang from source.
+#
+# The [tools] feature is the whole point of asking for it: the libraries arrive
+# transitively under the ports that link them, and only this feature installs
+# the executables.
+host-dep-ports: ['glslang[tools]']
+
+# The overlay repo, on every platform: a path relative to the source/repos
+# directory, or an absolute one. VCPKG_OVERLAY_PORTS overrides it.
+overlay-ports: vcpkg-overlay
+
+# Ports the overlay pins to a commit on an upstream branch, moved to that
+# branch's current commit by every daily (update-master-overlay-port).
+#
+# The update is made in a worktree of the overlay and built there on the
+# primary triplet before anything is pushed. A build that fails is handed to
+# Claude Code (see port-fixer below) to fix in that worktree; the update is
+# published once the build passes, and dropped -- the port staying at the
+# pins it had -- if it never does.
+#
+#   port        the overlay port's directory name.
+#   overlay     the overlay repo on disk, as for overlay-ports above.
+#   upstream    the GitHub repository the port is built from.
+#   branch      the branch it follows.
+#   ref-var     the set() in portfile.cmake holding the commit, and
+#   sha512-var  the one holding that commit's archive hash.
+#   submodules  submodules the port fetches separately, each pinned to the
+#               commit upstream itself records for it at the new commit: a
+#               path in upstream's tree, the GitHub repository it comes from,
+#               and its two set() names. All of them resolve or the update is
+#               abandoned, since a submodule left behind is a combination
+#               nobody has built.
+#   version     where upstream says its version, read at the new commit: a
+#               file and a regex whose first group is the version. The port's
+#               vcpkg.json "version" is <that>-<n>, n starting at 1 for each
+#               new upstream version and counting up with every update.
+#               Without it, or when nothing matches, the version is kept and
+#               n still counts up.
+#   spec        what to build on the primary triplet; the port with the
+#               features the dep-ports list gives it, when it has none.
+master-overlay-ports:
+  - port:       wxwidgets
+    overlay:    vcpkg-overlay
+    upstream:   https://github.com/wxWidgets/wxWidgets
+    branch:     master
+    ref-var:    WX_REF
+    sha512-var: WX_SHA512
+    submodules:
+      - path:       src/stc/lexilla
+        upstream:   https://github.com/wxWidgets/lexilla
+        ref-var:    LEXILLA_REF
+        sha512-var: LEXILLA_SHA512
+      - path:       src/stc/scintilla
+        upstream:   https://github.com/wxWidgets/scintilla
+        ref-var:    SCINTILLA_REF
+        sha512-var: SCINTILLA_SHA512
+    # Matched on the #define itself, within its line. Upstream has a comment
+    # naming wxVERSION_STRING above it, and a pattern that could run across
+    # lines took the comment and ran on to the 3 of wxMAJOR_VERSION: on
+    # 2026-12-03 the port's version became "3-1".
+    version:
+      file:    include/wx/version.h
+      pattern: '(?m)^[ \t]*#[ \t]*define[ \t]+wxVERSION_STRING[ \t]+wxT\("wxWidgets[ \t]+(\d+(?:\.\d+)+)'
+
+# What fixes a master overlay port whose update does not build: Claude Code in
+# batch mode, under the account the builder runs as, with every permission
+# granted -- nobody is there to answer a prompt.
+#
+#   command          the executable, looked up on PATH.
+#   attempts         sessions to start before the update is dropped.
+#   timeout-minutes  how long one session may run before it is stopped.
+#   model            passed as --model; empty for the CLI's default.
+port-fixer:
+  command:         claude
+  attempts:        3
+  timeout-minutes: 240
+  model:           ''

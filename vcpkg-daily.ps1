@@ -58,7 +58,7 @@ $stage_dir  = "$stage_root/$PID"
 # package list rather than what the run was asked to build.
 $packages          = $null
 $skip_packages     = @()
-$disable_wx_update = $false
+$disable_master_update = $false
 $filtered_args     = @()
 for ($i = 0; $i -lt $args.count; $i++) {
     if     ($args[$i] -match '^--?packages?=(.+)')          { $packages      = @($matches[1] -split '[,\s]+' | ?{ $_ }) }
@@ -71,7 +71,7 @@ for ($i = 0; $i -lt $args.count; $i++) {
         $skip_packages = @()
         while ($i+1 -lt $args.count -and $args[$i+1] -notmatch '^-') { $skip_packages += $args[++$i] -split '[,\s]+' | ?{ $_ } }
     }
-    elseif ($args[$i] -match '^--?disable[-_]?wx[-_]?update$') { $disable_wx_update = $true }
+    elseif ($args[$i] -match '^--?disable[-_]?(wx|master)[-_]?update$') { $disable_master_update = $true }
     else   { $filtered_args += $args[$i] }
 }
 
@@ -233,221 +233,39 @@ $whole_run = test-wholerun @($build_triplets | %{ "$_" }) $packages $skip_packag
 "INFO: vcpkg packages upgrade started on $(date)."
 show-freespace (get-reposroot)
 
-# set-content ends lines the way the platform does, so a Windows builder
-# rewriting a port file turns every line of it CRLF: the whole file reads as
-# changed, and the overlay ends up carrying both endings depending on which
-# builder got to the update first. Write LF whatever the platform, which is
-# what the overlay's files are.
-function set-contentlf([string]$path, [string[]]$lines) {
-    [io.file]::WriteAllText((convert-path $path), (($lines -join "`n") + "`n"))
-}
-
-# Replace the value in a `set(NAME value)` line, leaving the spacing that lines
-# the values up alone. By name, so the order the pins sit in does not matter and
-# nothing here has to count lines in the portfile.
-function set-cmakevar([string[]]$lines, [string]$name, [string]$value) {
-    @($lines | %{
-        $_ -replace ('^(\s*set\(' + [regex]::escape($name) + '\s+)\S+(\).*)$'),
-                    ('${1}' + $value + '${2}')
-    })
-}
-
-# The commit a wxWidgets commit records for one of its submodules.
+# The ports builder.yml pins to an upstream branch -- wxwidgets, at wxWidgets
+# master -- moved to that branch's current commit before anything is built, so
+# tonight's packages are built from it. Each update is built on the primary
+# triplet first and only published once it builds, Claude Code fixing the port
+# if it does not; see update-masteroverlayport. One whose update is dropped is
+# built at the pins it had, and counted against the run at the end.
 #
-# The submodule is a gitlink, so the source archive has an empty directory
-# where it should be and the commit lives only in the tree. ls-remote cannot
-# read a tree, so this asks the API, which answers for a public repository
-# without a token.
-function get-wxsubmodulesha([string]$wx_sha, [string]$path) {
-    $url = "https://api.github.com/repos/wxWidgets/wxWidgets/contents/$path" + "?ref=$wx_sha"
+# --disable-master-update builds the ports exactly as the overlay has them,
+# instead of first moving their pins. Wanted when the overlay is carrying a
+# change being tested, or pinned to a commit on purpose: the update rewrites the
+# pins and pushes the result, so an ordinary run would quietly replace what is
+# being built. --disable-wx-update is its old name.
+$master_update_failures = @()
 
+foreach ($entry in @(get-masteroverlayports)) {
+    if ($entry.Port -notin $selected_port_names) { continue }
+
+    if ($disable_master_update) {
+        "INFO: --disable-master-update given, leaving $($entry.Port) at its current pins."
+        continue
+    }
+
+    # Whatever goes wrong in the update, the builds behind it still run, from
+    # the pins the overlay has.
     try {
-        $info = (iwr -usebasicparsing $url).content | convertfrom-json
+        $status = update-master-overlay-port $entry
     }
     catch {
-        write-warning "could not read $path at ${wx_sha}: $($_.exception.message)"
-        return $null
+        "WARNING: the $($entry.Port) master update stopped on: $($_ | out-string)"
+        $status = 'failed'
     }
 
-    if ($info.type -ne 'submodule' -or $info.sha -notmatch '^[0-9a-f]{40}$') {
-        write-warning "$path at $wx_sha is not a submodule pointer"
-        return $null
-    }
-
-    $info.sha
-}
-
-# --disable-wx-update builds the wxwidgets port exactly as the overlay has
-# it, instead of first moving its pins to today's upstream master. Wanted
-# when the overlay is carrying a change being tested, or pinned to a commit
-# on purpose: the update below rewrites WX_REF and the two submodule pins
-# and commits the result, so an ordinary run would quietly replace what is
-# being built and push that.
-if ($disable_wx_update -and 'wxwidgets' -in $selected_port_names) {
-    "INFO: --disable-wx-update given, leaving the wxwidgets port at its current pins."
-}
-
-if (-not $disable_wx_update -and 'wxwidgets' -in $selected_port_names) {
-    # Which commit master is at, rather than what master.tar.gz happens to
-    # contain.
-    #
-    # The archive of a branch is regenerated for whatever that branch points
-    # at when it is asked for, so a SHA512 taken here was only true until the
-    # next commit landed upstream -- and the port is not built until hours
-    # later. On 2026-09-28 master moved in between and every triplet failed on
-    # "download had an unexpected hash" before a single file was compiled. The
-    # archive of a commit is the same bytes every time, so pinning the port to
-    # one makes the pair it records stay true.
-    #
-    # lexilla and scintilla are pinned with it, to the commits wxWidgets itself
-    # records for them, so a pin left a few days behind master is still a set
-    # that goes together -- rather than an old wxWidgets built against whatever
-    # those two branches reached today, which is a combination nobody has built.
-    #
-    # ls-remote rather than the API for master: no token, no rate limit, and
-    # git is already here. --heads keeps a tag of the same name out of it.
-    $wx_sha = @(invoke-git ls-remote --heads https://github.com/wxWidgets/wxWidgets.git master |
-                %{ ($_ -split '\s+')[0] } | ?{ $_ -match '^[0-9a-f]{40}$' })
-
-    if ($lastexitcode -ne 0 -or -not $wx_sha) {
-        write-error "could not resolve the wxWidgets master commit; leaving the port alone"
-    }
-
-    $wx_sha = $wx_sha[0]
-
-    $overlay_dir = $(if ($env:VCPKG_OVERLAY_PORTS) { $env:VCPKG_OVERLAY_PORTS } else { (get-overlayports) })
-
-    # Held for the pull, the commit and the push together rather than through
-    # update-checkout, which is one update and would let another run in
-    # between this one reading the portfile and pushing its rewrite of it. The
-    # --autostash is why this could not use it in any case: the whole point here
-    # is a tree with a local edit in it.
-    $overlay_lock = lock-git $overlay_dir
-
-    pushd $overlay_dir
-
-    # Every builder runs this, so pick up whichever one got here first: the hash
-    # check below then sees its commit and there is nothing left to do.
-    invoke-git pull --rebase --autostash
-
-    if (-not ((gc wxwidgets/portfile.cmake) -match ("set\(WX_REF\s+" + $wx_sha))) {
-        # Downloaded only once there is something to record. Most nights
-        # another builder has already pushed this commit, or master has not
-        # moved at all, and neither wants twenty megabytes fetched to find out.
-        # All three or none. Moving wxWidgets and leaving the submodules where
-        # they were is the mismatch this pinning exists to stop, so a submodule
-        # that cannot be resolved abandons the update and leaves the port at the
-        # consistent set it already had.
-        $lexilla_sha   = get-wxsubmodulesha $wx_sha 'src/stc/lexilla'
-        $scintilla_sha = get-wxsubmodulesha $wx_sha 'src/stc/scintilla'
-
-        if (-not $lexilla_sha -or -not $scintilla_sha) {
-            write-warning 'leaving the wxwidgets port at its current pins'
-        }
-        else {
-
-        $temp_dir = "$env:TEMP/wx-port-temp"
-
-        ni -it dir $temp_dir -ea ignore | out-null
-
-        # Not curl: Windows PowerShell aliases that to invoke-webrequest, which
-        # has no -LO, so this died on a parameter it never saw the moment the
-        # scheduled tasks moved off pwsh. invoke-webrequest is the one spelling
-        # both shells agree on. Absolute paths, since -outfile resolves against
-        # the process directory and not the PowerShell one.
-        function get-sha512([string]$url, [string]$into) {
-            iwr -usebasicparsing $url -outfile $into
-
-            (get-filehash -a sha512 $into).hash.tolower()
-        }
-
-        $new_wx_hash = get-sha512 `
-            "https://github.com/wxWidgets/wxWidgets/archive/$wx_sha.tar.gz" "$temp_dir/wx.tar.gz"
-        $new_lexilla_hash = get-sha512 `
-            "https://github.com/wxWidgets/lexilla/archive/$lexilla_sha.tar.gz" "$temp_dir/lexilla.tar.gz"
-        $new_scintilla_hash = get-sha512 `
-            "https://github.com/wxWidgets/scintilla/archive/$scintilla_sha.tar.gz" "$temp_dir/scintilla.tar.gz"
-
-        ri -r -fo $temp_dir
-
-        # Six values rewritten together: a commit says which source and a hash
-        # says the bytes it arrives as, and any one of them out of step with
-        # the rest is a port that cannot build.
-        $wx_portfile = @(gc wxwidgets/portfile.cmake)
-
-        foreach ($pin in @(
-            @{ Name = 'WX_REF';           Value = $wx_sha },
-            @{ Name = 'WX_SHA512';        Value = $new_wx_hash },
-            @{ Name = 'LEXILLA_REF';      Value = $lexilla_sha },
-            @{ Name = 'LEXILLA_SHA512';   Value = $new_lexilla_hash },
-            @{ Name = 'SCINTILLA_REF';    Value = $scintilla_sha },
-            @{ Name = 'SCINTILLA_SHA512'; Value = $new_scintilla_hash })) {
-
-            $wx_portfile = set-cmakevar $wx_portfile $pin.Name $pin.Value
-        }
-
-        set-contentlf wxwidgets/portfile.cmake $wx_portfile
-
-        # Read at the pinned commit, not at master, or the version recorded
-        # here can be one from a commit the port does not build.
-        #
-        # Matched on the #define itself, within its line. The content is one
-        # string, so the old '.*wxVERSION_STRING\D+([\d.]+)' could run across
-        # lines, and once upstream added a comment naming wxVERSION_STRING
-        # above the #define it took the comment and ran on to the 3 of
-        # wxMAJOR_VERSION: on 2026-12-03 the port's version became "3-1".
-        $wx_master_ver = (
-            iwr -usebasicparsing "https://raw.githubusercontent.com/wxWidgets/wxWidgets/$wx_sha/include/wx/version.h" | % content |
-            sls '(?m)^[ \t]*#[ \t]*define[ \t]+wxVERSION_STRING[ \t]+wxT\("wxWidgets[ \t]+(\d+(?:\.\d+)+)' | select -first 1
-        ).matches.groups[1].value
-
-        # Better the port keep the version it has than take one nothing
-        # parsed.
-        if (-not $wx_master_ver) {
-            write-warning 'could not read wxVERSION_STRING from version.h; keeping the port version'
-
-            $wx_master_ver = ((gc -raw wxwidgets/vcpkg.json) -replace '(?s).*"version": "([^-"]+)-.*', '$1')
-        }
-
-        set-contentlf wxwidgets/vcpkg.json `
-            @(gc wxwidgets/vcpkg.json | %{
-                $(if ($_ -match '^(  "version": ")([^-]+)-(\d+)(".*)') {
-                    $matches.1 + $wx_master_ver + '-' +
-                    $(if ($matches.2 -ne $wx_master_ver) { 1 } `
-                      else { [convert]::toint32($matches.3) + 1 }) +
-                    $matches.4 } `
-                else { $_ }) })
-
-        invoke-git commit -a -m "wxwidgets: update master commit + bump ver" --signoff
-
-        if ($lastexitcode -ne 0) {
-            write-error 'failed to commit the wxwidgets port update in the overlay'
-        }
-        else {
-            # Another builder can still have pushed between the pull above and
-            # here, which leaves a non-fast-forward. Rebase onto it and retry
-            # rather than failing the nightly over a lost race.
-            $pushed = $false
-
-            foreach ($try in 1..3) {
-                invoke-git push
-
-                if ($lastexitcode -eq 0) { $pushed = $true; break }
-
-                "INFO: push rejected, rebasing onto the remote and retrying ($try)."
-                invoke-git pull --rebase --autostash
-            }
-
-            if (-not $pushed) {
-                write-error 'failed to push the wxwidgets port update to the overlay'
-            }
-        }
-        }
-    }
-
-    popd
-
-    unlock-git $overlay_lock
+    if ($status -eq 'failed') { $master_update_failures += $entry.Port }
 }
 
 # Every upgrade in this script goes through here so that none of them can go
@@ -1560,8 +1378,8 @@ foreach ($unit in @($pack_units.values | sort-object Toolkit, Triplet)) {
             # sftp reads this batch a line at a time, so write LF
             # whatever the builder: add-content ends lines the platform's
             # way, and a CR riding along on a put becomes part of the
-            # remote file name. set-contentlf lives in the script scope,
-            # which a thread job's runspace does not see, so write inline.
+            # remote file name. set-contentlf is the module's, which a
+            # thread job's runspace has not loaded, so write inline.
             $batch = new-temporaryfile
             $batch_lines = @()
             foreach ($zip in $chunk) {
@@ -1699,6 +1517,10 @@ if ($cleanup_failures) {
     "WARNING: failed to delete what nothing depends on from: $($cleanup_failures -join ', ')"
 }
 
+if ($master_update_failures) {
+    "WARNING: master update dropped, built at the pins they had: $($master_update_failures -join ', ')"
+}
+
 if ($unchanged_count) {
     "INFO: $unchanged_count package(s) this run did not rebuild were left published as they are; -f repacks and reuploads everything."
 }
@@ -1709,11 +1531,13 @@ if ($unchanged_count) {
 # command in a `;` chain actually read. The run gets this far either way --
 # stopping at the first failed port would cost every triplet behind it -- so
 # the failures are counted here rather than thrown when they happen.
-if ($build_failures -or $pack_failures.count -or $upload_failures.count -or $cleanup_failures) {
+if ($build_failures -or $pack_failures.count -or $upload_failures.count -or $cleanup_failures -or
+    $master_update_failures) {
     write-error ("vcpkg upgrade failed: $((@($build_failures) | sort-object -unique).count) build, " +
                  "$((@($pack_failures) | sort-object -unique).count) packaging, " +
                  "$((@($upload_failures) | sort-object -unique).count) upload, " +
-                 "$(@($cleanup_failures).count) server cleanup; see the WARNING lines above")
+                 "$(@($cleanup_failures).count) server cleanup, " +
+                 "$(@($master_update_failures).count) master update; see the WARNING lines above")
 
     exit 1
 }

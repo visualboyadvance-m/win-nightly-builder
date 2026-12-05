@@ -33,256 +33,475 @@ $ROOT           = $(if ($iswindows) { if ((hostname) -match '^win[-_]?builder') 
 
 $REPOS_ROOT     = $ROOT + '/source/repos'
 
-# The ports the binary packages are built from, and the features they are built
-# with. The features have to be the ones VCPKG_DEPS in the emulator's top-level
-# CMakeLists.txt asks for: nothing in a package's name records which features
-# went into it, so a consumer that asks for one this list did not build gets a
-# package silently short of it, and one that asks for a port whose defaults
-# this list turned off ([core]) rebuilds it from source to add them. Ports
-# named here and not there are the other way round -- extra features on things
-# wxWidgets only pulls in transitively -- and cost the consumer nothing.
-#
-# Nothing is named here merely to keep it upgraded. x264, x265 and openssl
-# were, and tiff and vulkan-headers on Linux: vcpkg upgrade rebuilds the
-# packages it is given and their dependents, never their already-installed
-# dependencies, so a port that only ever arrived transitively stayed at
-# whatever version first got installed -- x265 sat at 4.1 while the overlay was
-# at 4.3, and each overlay bump rebuilt ffmpeg against the stale copy.
-# vcpkg-daily.ps1 now takes every out-of-date package out before it builds
-# anything (see remove-stalepackages), and install --recurse brings a missing
-# dependency back at the current version, so they come back current unnamed --
-# and are packaged and published all the same, the packing step taking
-# everything installed rather than the names on this list.
-#
-# What the emulator links out of Qt, named outright instead of taking vcpkg's
-# default feature set. `core` is the token that turns the defaults off; every
-# other name here has to earn its place.
-#
-# src/qt/CMakeLists.txt asks find_package for Core, Gui, Widgets, OpenGL,
-# OpenGLWidgets, Network and PrintSupport; src/wx wants Core, Gui, Widgets,
-# PrintSupport and, under ENABLE_GLES, OpenGLWidgets. PrintSupport has no
-# feature of its own -- it arrives with widgets -- and OpenGLWidgets arrives
-# with opengl. freetype, harfbuzz, png and jpeg are what draws that GUI's text
-# and icons; pcre2, doubleconversion, thread and async-io are QtCore's own.
-#
-# What is deliberately not here, each checked against the source first:
-#
-#   sql, sql-sqlite, sql-psql  the emulator opens no database. sql-psql is also
-#                              how libpq got into the graph, and libpq does not
-#                              compile under the clang the mingw triplets use:
-#                              PostgreSQL maps sigsetjmp onto __builtin_setjmp,
-#                              whose void** argument clang 16 and later reject
-#                              outright rather than warn about.
-#   testlib                    Qt6::Test appears in one comment and nowhere else.
-#   concurrent, dnslookup      no QtConcurrent, QFuture or QDnsLookup anywhere.
-#   sessionmanager             no QSessionManager. Linux takes it anyway, under
-#                              xcb-sm, which asks for it by name.
-#   openssl, brotli            the only sockets are the plain QTcpSocket of the
-#                              GDB remote and the link cable. No TLS, no
-#                              QNetworkAccessManager, so nothing to decompress.
-#   zstd                       nothing compresses a resource with it.
-#   icu                        a very large port Qt wants for collation that
-#                              nothing here asks for -- and the one that cannot
-#                              cross-build to i686 at all; see $XP_SKIP_PORTS.
-$QT_FEATURES = 'core','gui','widgets','opengl','network','thread','freetype','harfbuzz','png','jpeg','pcre2','doubleconversion','async-io'
 
-# The set before any host's desktop additions, and what Android is built from.
-# $COMMON_DEP_PORTS exists for the same reason and a few lines further down:
-# Android is a cross target, and what a host adds for its own desktop is not
-# merely useless there but unbuildable -- an Android Qt asked for xcb and
-# fontconfig is a Qt asked to draw through an X server the device has not got.
-$COMMON_QT_FEATURES = $QT_FEATURES
+# ── builder.yml ──────────────────────────────────────────────────────
+#
+# The triplets, the port lists and the master overlay ports are read from
+# builder.yml next to this module, where the reasons for what is in them are
+# kept. VBAM_BUILDER_CONFIG names another file, which is what the tests use.
+#
+# What follows reads the file into the same $script: variables the module has
+# always had, so nothing below this section knows where they came from.
 
-# The platform's own additions, named here for the same reason the rest is:
-# vcpkg rejects a feature whose platform expression excludes the triplet, so
-# each of these can only be asked for where it applies. windeployqt is what
-# puts the Qt DLLs beside the executable; the X11 and fontconfig set is how Qt
-# opens a window on Linux at all, and leaving it out builds a Qt that cannot.
-if ($iswindows) {
-    $QT_FEATURES += 'windeployqt'
-}
-elseif ($islinux) {
-    $QT_FEATURES += 'dbus','egl','fontconfig','xcb','xcb-sm','xcb-xlib','xrender'
+# The platform and architecture the lists are chosen for. Arm64 is the only
+# architecture told apart: the Linux list keeps its native triplet by it, and
+# everything else here is x64.
+function get-builderplatform {
+    if ($iswindows)   { 'windows' }
+    elseif ($ismacos) { 'macos' }
+    else              { 'linux' }
 }
 
-# qtbase and qttools are what ENABLE_QT adds to VCPKG_DEPS -- the Qt 6
-# frontend's whole dependency, with qttools there for lrelease and lupdate --
-# and qttools is named bare because that is how the emulator asks for it. They
-# were built for the Android triplets alone until now, wxQt being the wx
-# backend there, which left every desktop triplet with no package to restore:
-# a build with ENABLE_QT=ON found no Qt for its triplet and compiled one from
-# source before it could start.
-#
-# They go ahead of wxwidgets rather than at the end because the Android list is
-# built from this one and wx links Qt on that target; see the ordering note in
-# vcpkg-daily.ps1, which installs and upgrades these in the order given.
-#
-# qtbase is named with its features rather than bare, and $QT_FEATURES just
-# above is where they are chosen and why.
-#
-# curl and expat are the online updater's libraries: expat parses the appcast
-# and curl is its HTTP client where the OS's own is not used. The emulator
-# names expat for every target and curl only for the XP triplet, Android and
-# Linux: on the other Windows triplets and on macOS wxSparkle downloads
-# through wxWebRequest or the OS itself (WinHTTP, NSURLSession), and
-# get-depports takes curl back out of their lists. What a triplet stops
-# asking for is removed from the trees and the server by the orphan pass in
-# vcpkg-daily.ps1 -- curl, and the openssl that came in under it.
-#
-# curl asks for [core,openssl]: one TLS backend, rather than a backend added
-# to the port's defaults. Naming a feature does not displace them, and curl's
-# default feature is ssl, which resolves to sspi -- schannel -- on Windows, so
-# curl[openssl] had compiled both backends into every Windows package and left
-# curl's own ordering to pick between them. core turns the defaults off.
-#
-# OpenSSL is also what the XP triplet needs, the one that cannot take
-# schannel at all: XP's stops at TLS 1.0 and SHA-1 certificates, so a curl
-# built on it reaches nothing on today's web. OpenSSL brings its own TLS, and
-# wxSparkle gives it the CA certificates it embeds.
-$DEP_PORTS      = echo zlib bzip2 'liblzma[tools]' lua pthreads 'curl[core,openssl]' expat 'sdl3[vulkan,libusb]' faudio gettext-libintl "qtbase[$($QT_FEATURES -join ',')]" qttools nanosvg 'wxwidgets[core]' openal-soft 'ffmpeg[x264,x265]'
-
-# Ports the XP target never gets, whatever the rest of the host list holds.
-#
-# Qt 6 requires Windows 10 1809 or later -- no version of it has ever run on
-# XP -- so a Qt package built for this triplet could not be used by anything,
-# and that alone is the reason this list exists.
-#
-# It could not be built either, which is how the problem announced itself.
-# qtbase took icu among its default features, and vcpkg's icu port cannot
-# reach i686 from an x86_64 host: its configure stops at "Cross compiling but
-# no --with-cross-build option specified", the port withholding that option on
-# purpose for a mingw target on a Windows host, because the Windows pkgdata
-# writes paths mingw's bash does not read. Moving qtbase and qttools into the
-# common list on 2026-11-12 asked for them here for the first time, and every
-# daily between then and 2026-11-17 failed on them. That half is history now:
-# icu is not in $QT_FEATURES, so nothing asks i686 to build it.
-$XP_SKIP_PORTS  = 'qtbase','qttools'
-
-# Ports the Windows triplets other than XP's and the macOS ones never get: the
-# updater's HTTP client, which they have from wxWebRequest or the OS. See the
-# note above $DEP_PORTS.
-$NO_CURL_PORTS  = 'curl'
-
-# The set before any host's desktop additions. $ANDROID_DEP_PORTS is built from
-# this rather than from $DEP_PORTS, which by then carries GTK, X11 and friends.
-$COMMON_DEP_PORTS = $DEP_PORTS
-
-if ($islinux) {
-    $DEP_PORTS  = @('gtk3[wayland]') + $DEP_PORTS
+function get-builderarch {
+    if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x64' }
 }
 
-if ($iswindows) {
-    $DEP_PORTS  = @('vulkan') + $DEP_PORTS
-} elseif ($islinux) {
-    # vulkan-headers is not named although the loader needs a matching one --
-    # 1.4.357 headers under a 1.4.363 loader fail its CMake -- for the reason
-    # the note above $DEP_PORTS gives.
-    $DEP_PORTS  = @('vulkan') + @('vulkan-loader[wayland,xlib,xcb]') + $DEP_PORTS
-} elseif ($ismacos) {
-    $DEP_PORTS  = @('vulkan-headers') + @('moltenvk') + $DEP_PORTS
+# convertfrom-yaml comes from the powershell-yaml module, which neither edition
+# of PowerShell ships. setup.ps1 -modules installs it, asking for elevation if
+# it has to, and this runs that the first time a builder loads the module
+# without it -- the same setup.ps1 a new builder is set up with, so there is
+# one place that knows how.
+function import-yamlmodule {
+    if (get-command convertfrom-yaml -ea ignore) { return }
+
+    if (-not (get-module -listavailable powershell-yaml)) {
+        write-warning 'the powershell-yaml module is not installed; running setup.ps1 -modules to install it'
+
+        # To the log, not to the caller: read-configfile returns what it
+        # outputs, and setup.ps1's lines came back as part of the parsed
+        # file, which then had none of the keys it plainly held.
+        install-setupmodules | %{ write-host $_ }
+    }
+
+    import-module powershell-yaml -ea ignore
+
+    if (-not (get-command convertfrom-yaml -ea ignore)) {
+        throw ('vbam-builder needs the powershell-yaml module to read builder.yml, and it could not be ' +
+               "installed; run $(join-path $PSScriptRoot 'setup.ps1') -modules")
+    }
 }
 
-$DEP_PORT_NAMES = $DEP_PORTS -replace '\[[^\]]+\]',''
+function install-setupmodules {
+    & (join-path $PSScriptRoot 'setup.ps1') -modules
+}
 
-# Android is a cross target, not a host, and the desktop pieces the host list
-# adds above are not merely useless in an APK but unbuildable: both gtk3 and
-# vulkan-loader declare `supports: !android`, and asking for them anyway --
-# which --allow-unsupported does -- drags the whole X11 stack behind them for a
-# triplet that has no X server. The vulkan port is fine: it gates the loader on
-# !android by itself, leaving the headers, which is all the NDK needs.
+# Every key builder.yml may hold, by where it may appear. Anything else is a
+# typo, and a typo in a list's name would otherwise be the list quietly
+# missing.
+$BUILDER_CONFIG_KEYS = @{
+    ''                       = 'triplets','android-triplets','primary-triplet','toolkits','qt-features',
+                               'dep-ports','xp','no-curl-ports','host-dep-ports','overlay-ports',
+                               'master-overlay-ports','port-fixer'
+    'triplets'               = 'windows','linux','macos'
+    'primary-triplet'        = 'windows','linux','macos'
+    'qt-features'            = 'common','windows','linux','macos','android'
+    'qt-features.android'    = 'remove','add'
+    'dep-ports'              = 'common','windows','linux','macos','android'
+    'dep-ports.android'      = 'add','specs'
+    'xp'                     = 'skip','specs'
+    'master-overlay-ports[]' = 'port','overlay','upstream','branch','ref-var','sha512-var',
+                               'submodules','version','spec'
+    'submodules[]'           = 'path','upstream','ref-var','sha512-var'
+    'version'                = 'file','pattern'
+    'port-fixer'             = 'command','attempts','timeout-minutes','model'
+}
+
+# $kind names the entry in that table when $where, which the message
+# gives, is not itself one -- an element of a list. $file is the file the
+# message names.
+function assert-configkeys($map, [string]$where, [string]$kind = $where, [string]$file = 'builder.yml') {
+    if ($null -eq $map) { return }
+
+    if ($map -isnot [System.Collections.IDictionary]) {
+        throw "${file}: $(if ($where) { $where } else { 'the file' }) has to be a mapping"
+    }
+
+    $allowed = $script:BUILDER_CONFIG_KEYS[$kind]
+
+    foreach ($key in @($map.keys)) {
+        if ("$key" -notin $allowed) {
+            throw "${file}: unknown key '$key'$(if ($where) { " under $where" }); expected one of: $($allowed -join ', ')"
+        }
+    }
+}
+
+# One value out of the parsed file by its path of keys, or $null when any
+# step of the way is missing -- indexing a missing section would throw.
+function get-configvalue($map, [string[]]$keys) {
+    foreach ($key in $keys) {
+        if ($map -isnot [System.Collections.IDictionary] -or -not $map.contains($key)) { return $null }
+
+        $map = $map[$key]
+    }
+
+    ,$map
+}
+
+# A list of strings out of the parsed file, whatever shape YAML gave it: a
+# missing or empty entry is no strings, a lone scalar one. Unrolled like any
+# other output, so callers wrap it in @().
 #
-# Qt used to be the other direction, named here and nowhere else. It is in the
-# common list now, for the desktop Qt frontend, and Android takes it from there
-# -- wxQt is still the wx backend on this target, and the target's copy is
-# still what gets the *host* Qt built, since vcpkg records qtbase:<host> as a
-# host dependency of qtbase:*-android and both moc and androiddeployqt run on
-# the build machine.
+# An entry that is not a scalar -- a list or a mapping where a name should be
+# -- is an error rather than something to turn into a string.
+function get-configlist($value, [string]$where) {
+    if ($null -eq $value) { return }
+
+    if ($value -is [string] -or $value -is [ValueType]) { return "$value" }
+
+    if ($value -is [System.Collections.IDictionary]) {
+        throw "builder.yml: $where has to be a list, not a mapping"
+    }
+
+    foreach ($item in $value) {
+        if ($null -eq $item -or ($item -isnot [string] -and $item -isnot [ValueType])) {
+            throw "builder.yml: $where holds something other than a name"
+        }
+
+        "$item"
+    }
+}
+
+# A name-to-spec mapping, such as xp.specs, as a hashtable.
+function get-configspecs($value, [string]$where) {
+    $specs = @{}
+
+    if ($null -eq $value) { return $specs }
+
+    if ($value -isnot [System.Collections.IDictionary]) {
+        throw "builder.yml: $where has to be a mapping of port names to specs"
+    }
+
+    foreach ($key in @($value.keys)) {
+        $spec = $value[$key]
+
+        if ($spec -isnot [string]) {
+            throw "builder.yml: $where.$key has to be a port spec, quoted"
+        }
+
+        $specs["$key"] = $spec
+    }
+
+    $specs
+}
+
+# Swap the entries a specs mapping names for the spec it gives them, matched
+# on the port name alone, so 'sdl3' replaces 'sdl3[vulkan,libusb]'.
+function set-portspecs([string[]]$ports, [hashtable]$specs) {
+    @($ports | %{
+        $name = $_ -replace '\[[^\]]+\]',''
+
+        if ($specs -and $specs.contains($name)) { $specs[$name] } else { $_ }
+    })
+}
+
+# A path from builder.yml: absolute as it stands, ~ for the home directory, and
+# anything else relative to the source/repos directory the checkouts are in.
+function resolve-configpath([string]$path) {
+    if (-not $path) { return $path }
+
+    if ($path -match '^~[/\\]?') {
+        $home_dir = $(if ($env:HOME) { $env:HOME } else { $env:USERPROFILE })
+
+        return join-path $home_dir ($path -replace '^~[/\\]?', '')
+    }
+
+    if ([IO.Path]::IsPathRooted($path)) { return $path }
+
+    join-path $script:REPOS_ROOT $path
+}
+
+# One YAML file, parsed and its keys checked; the name in the messages is
+# the file's own, so a mistake in local-build.yml says so.
+function read-configfile([string]$path) {
+    $file = split-path -leaf $path
+
+    if (-not (test-path $path)) { throw "${file}: $path does not exist" }
+
+    import-yamlmodule
+
+    # convertfrom-yaml reports a syntax error as a non-terminating error and
+    # returns nothing, so stop on it. YamlDotNet's own exception says what is
+    # wrong and where, under the MethodInvocationException PowerShell wraps it
+    # in.
+    try {
+        $config = convertfrom-yaml -ordered ([IO.File]::ReadAllText((convert-path $path))) -ea stop
+    }
+    catch {
+        $e = $_.exception
+
+        while ($e.innerexception -and $e -is [System.Management.Automation.MethodInvocationException]) { $e = $e.innerexception }
+
+        $at = $(if ($e.psobject.properties['Start'] -and $e.Start) { " at line $($e.Start.Line), column $($e.Start.Column)" })
+
+        throw "${file}: $path does not parse$at`: $($e.message)"
+    }
+
+    if ($null -eq $config) { throw "${file}: $path is empty" }
+
+    assert-configkeys $config '' '' $file
+
+    foreach ($section in 'triplets','primary-triplet','qt-features','dep-ports','xp','port-fixer') {
+        assert-configkeys (get-configvalue $config $section) $section $section $file
+    }
+
+    assert-configkeys (get-configvalue $config 'qt-features','android') 'qt-features.android' 'qt-features.android' $file
+    assert-configkeys (get-configvalue $config 'dep-ports','android')   'dep-ports.android'   'dep-ports.android'   $file
+
+    $config
+}
+
+# builder.yml with local-build.yml merged over it.
 #
-# SDL3 drops its libusb feature here: on Android the HID backend is the Java one
-# under org/libsdl/app, which the APK carries itself, and the feature only turns
-# on SDL_HIDAPI_LIBUSB. The port is not platform-gated, so asking for it builds
-# libusb for a target that never links it.
+# local-build.yml sits next to builder.yml and is this builder's own, never
+# committed: what one machine does differently -- a triplet list of its own, a
+# different primary triplet, another fixer model -- without a change every
+# builder pulls. It holds only what it changes. Mappings are merged key by key,
+# all the way down; anything else it gives, a list or a value, replaces what
+# builder.yml has there whole, so a local triplets.windows is the list that
+# builder builds and not an addition to the shared one.
 #
-# Qt is swapped the same way, and for the same kind of reason. This target
-# draws through GLES rather than desktop GL, so it wants egl and gles2; it
-# links no QTcpSocket, so network goes. concurrent is left unnamed although
-# the Android build has it: the port asks for qtbase[concurrent,thread] of
-# itself on this platform, so naming it would only repeat the port.
+# -nolocal reads builder.yml alone, which is what the tests check the shared
+# lists against.
+function read-builderconfig([string]$path, [switch]$nolocal) {
+    $config = read-configfile $path
+
+    $local = join-path (split-path $path) 'local-build.yml'
+
+    if (-not $nolocal -and (test-path $local)) {
+        $config = merge-config $config (read-configfile $local)
+    }
+
+    $config
+}
+
+# $over merged into $base, neither changed: mappings key by key and
+# recursively, everything else from $over where it has the key.
 #
-# testlib is here although the emulator links no QTest: wxQt does. Its CMake
-# asks find_package for Qt6 Test, which wxUIActionSimulator is built on, and
-# the wxwidgets port does not declare a qtbase dependency to say so. Trimming
-# testlib out of the Android set made wxwidgets fail on every Android triplet
-# whose Qt was rebuilt trimmed.
+# Assigned rather than returned where a value may be a list, since a list
+# returned from a function is unrolled on the way out.
+function merge-config($base, $over) {
+    $merged = [ordered]@{}
+
+    foreach ($key in @($base.keys)) { $merged[$key] = $base[$key] }
+
+    foreach ($key in @($over.keys)) {
+        if ($merged[$key] -is [System.Collections.IDictionary] -and $over[$key] -is [System.Collections.IDictionary]) {
+            $merged[$key] = merge-config $merged[$key] $over[$key]
+        }
+        else {
+            $merged[$key] = $over[$key]
+        }
+    }
+
+    $merged
+}
+
+# Everything the module keeps from builder.yml, for one platform and
+# architecture: the lists the rest of this module reads as $script:NAME.
 #
-# Built from $COMMON_QT_FEATURES, never from $QT_FEATURES: by here the latter
-# carries whatever the running host added for its own desktop -- windeployqt
-# on Windows, the X11 and fontconfig set on Linux -- and Android wants none of
-# it. Taking the wrong one asked an Android Qt for xcb, and for egl twice.
-$ANDROID_QT_FEATURES = @($COMMON_QT_FEATURES | ?{ $_ -ne 'network' }) +
-                       @('egl', 'gles2', 'testlib')
+# A function of its arguments alone, so the tests can ask what Linux or macOS
+# would get from a Windows builder. How the lists are put together is here;
+# what is in them, and why, is in builder.yml.
+function get-builderlists {
+    param(
+        [parameter(mandatory)]$config,
+        [validateset('windows','linux','macos')][string]$platform = (get-builderplatform),
+        [validateset('x64','arm64')][string]$arch = (get-builderarch)
+    )
 
-$ANDROID_DEP_PORTS = @('vulkan') +
-                     ($COMMON_DEP_PORTS `
-                         -replace '^sdl3\[.*\]$', 'sdl3[vulkan]' `
-                         -replace '^qtbase\[.*\]$', "qtbase[$($ANDROID_QT_FEATURES -join ',')]")
+    $lists = [ordered]@{}
 
-$ANDROID_DEP_PORT_NAMES = $ANDROID_DEP_PORTS -replace '\[[^\]]+\]',''
+    # Qt's features: the common set, then this platform's additions. Android
+    # starts from the common set again, never from a platform's.
+    
+    $lists.COMMON_QT_FEATURES = @(get-configlist (get-configvalue $config 'qt-features','common') 'qt-features.common')
 
-# Build tooling, wanted on the machine doing the building and nowhere else.
-# glslang[tools] is the glslangValidator and spirv-remap executables. The
-# emulator's shaders are compiled during its build, by a binary that has to run
-# on the build machine, so what a cross target wants is the *host* copy -- a
-# target-architecture build of it is a compiler the builder cannot run, and on
-# Android a shader compiler shipped in an APK that nothing would execute.
-# Naming it here is what gets it built and published for every host triplet the
-# platform defines, so a consumer restoring the packages finds the tools sitting
-# there instead of compiling glslang from source.
-#
-# The [tools] feature is the whole point of asking for it: the libraries arrive
-# transitively under the ports that link them, and only this feature installs
-# the executables.
-$HOST_DEP_PORTS = @('glslang[tools]')
+    if (-not $lists.COMMON_QT_FEATURES) { throw 'builder.yml: qt-features.common is empty' }
 
-$HOST_DEP_PORT_NAMES = $HOST_DEP_PORTS -replace '\[[^\]]+\]',''
+    $lists.QT_FEATURES = @($lists.COMMON_QT_FEATURES) + @(get-configlist (get-configvalue $config 'qt-features',$platform) "qt-features.$platform")
 
-# Every port name any list can name, for validating --packages/--skip-packages.
-$ALL_DEP_PORT_NAMES = @($DEP_PORT_NAMES) + @($ANDROID_DEP_PORT_NAMES) + @($HOST_DEP_PORT_NAMES) |
-                      select-object -unique
+    $qt_remove  = @(get-configlist (get-configvalue $config 'qt-features','android','remove') 'qt-features.android.remove')
 
-$TRIPLETS       = if ($iswindows) {
-		      'x86-mingw-static','x64-mingw-static',(echo x64 x86 arm64 | %{ "$_-windows" } | %{ $_,"$_-static" }) | echo
-		  } elseif ($islinux) {
-		      # Native only: vcpkg's linux triplets name a target architecture
-		      # but no toolchain, so building the other one would need a cross
-		      # compiler and a full sysroot. Build whichever the host already is.
-		      if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') {
-			  'arm64-linux'
-		      } else {
-			  'x64-linux'
-		      }
-		  } elseif ($ismacos) {
-		      'x64-osx','arm64-osx'
-		  }
+    $lists.ANDROID_QT_FEATURES = @($lists.COMMON_QT_FEATURES | ?{ $_ -notin $qt_remove }) +
+                                 @(get-configlist (get-configvalue $config 'qt-features','android','add') 'qt-features.android.add')
 
-# One per APK published on https://nightly.visualboyadvance-m.org/ --
-# visualboyadvance-m-{arm64,arm,x86_64,x86,riscv64}.apk.  These are cross
-# builds, only set up on Linux and macOS, and they roughly double the work, so
-# they are opt-in via --android rather than part of $TRIPLETS.
-$ANDROID_TRIPLETS = 'arm64-android','arm-neon-android','x64-android','x86-android','riscv64-android'
+    # The port lists. qtbase is named bare in the file and given the Qt
+    # features here, the desktop set or Android's.
+    $common = @(get-configlist (get-configvalue $config 'dep-ports','common') 'dep-ports.common')
 
-# The toolkits beside the default one. Each gets a vcpkg tree of its own next to
-# the default checkout -- v143 installs into vcpkg-v143 beside it -- so
-# this is also the list get-vcpkgtrees builds the lock set from, and the two
-# must not be able to disagree about what trees exist.
-$TOOLKITS       = @('v143')
+    if (-not $common) { throw 'builder.yml: dep-ports.common is empty' }
 
-# The triplets that can host a build on this platform: the plain OS ones, with
-# neither -static nor mingw, which are the triplets vcpkg builds host tools
-# for. On Windows that is every architecture's own machine -- x64-windows,
-# x86-windows, arm64-windows -- and not only the one this builder happens to
-# run on, since an Android build can be hosted on any of them.
-$HOST_TRIPLETS = @($TRIPLETS | ?{ $_ -match '^[^-]+-(windows|linux|osx)$' })
+    if (@($common | ?{ $_ -match '^qtbase\[' })) {
+        throw 'builder.yml: name qtbase bare in dep-ports.common; its features come from qt-features'
+    }
+
+    $with_qt = {
+        param([string[]]$ports, [string[]]$features)
+        @($ports | %{ if ($_ -eq 'qtbase') { "qtbase[$($features -join ',')]" } else { $_ } })
+    }
+
+    $lists.COMMON_DEP_PORTS = & $with_qt $common $lists.QT_FEATURES
+
+    $lists.DEP_PORTS = @(get-configlist (get-configvalue $config 'dep-ports',$platform) "dep-ports.$platform") + @($lists.COMMON_DEP_PORTS)
+
+    $lists.ANDROID_SPECS = get-configspecs (get-configvalue $config 'dep-ports','android','specs') 'dep-ports.android.specs'
+
+    $lists.ANDROID_DEP_PORTS = @(get-configlist (get-configvalue $config 'dep-ports','android','add') 'dep-ports.android.add') +
+                               @(set-portspecs (& $with_qt $common $lists.ANDROID_QT_FEATURES) $lists.ANDROID_SPECS)
+
+    $lists.HOST_DEP_PORTS = @(get-configlist (get-configvalue $config 'host-dep-ports') 'host-dep-ports')
+
+    $lists.XP_SKIP_PORTS = @(get-configlist (get-configvalue $config 'xp','skip') 'xp.skip')
+    $lists.XP_SPECS      = get-configspecs (get-configvalue $config 'xp','specs') 'xp.specs'
+    $lists.NO_CURL_PORTS = @(get-configlist (get-configvalue $config 'no-curl-ports') 'no-curl-ports')
+
+    $lists.DEP_PORT_NAMES         = @($lists.DEP_PORTS)         -replace '\[[^\]]+\]',''
+    $lists.ANDROID_DEP_PORT_NAMES = @($lists.ANDROID_DEP_PORTS) -replace '\[[^\]]+\]',''
+    $lists.HOST_DEP_PORT_NAMES    = @($lists.HOST_DEP_PORTS)    -replace '\[[^\]]+\]',''
+
+    # Every port name any list can name, for validating --packages/--skip-packages.
+    $lists.ALL_DEP_PORT_NAMES = @(@($lists.DEP_PORT_NAMES) + @($lists.ANDROID_DEP_PORT_NAMES) +
+                                  @($lists.HOST_DEP_PORT_NAMES) | select-object -unique)
+
+    # Linux builds its native triplet only; see the note in builder.yml.
+    $triplets = @(get-configlist (get-configvalue $config 'triplets',$platform) "triplets.$platform")
+
+    if ($platform -eq 'linux') { $triplets = @($triplets | ?{ $_ -match "^$arch-" }) }
+
+    if (-not $triplets) { throw "builder.yml: triplets.$platform has no triplet for $arch" }
+
+    $lists.TRIPLETS         = $triplets
+    $lists.ANDROID_TRIPLETS = @(get-configlist (get-configvalue $config 'android-triplets') 'android-triplets')
+    $lists.TOOLKITS         = @(get-configlist (get-configvalue $config 'toolkits') 'toolkits')
+
+    # The triplets that can host a build on this platform: the plain OS ones,
+    # with neither -static nor mingw, which are the triplets vcpkg builds host
+    # tools for. On Windows that is every architecture's own machine --
+    # x64-windows, x86-windows, arm64-windows -- and not only the one this
+    # builder happens to run on, since an Android build can be hosted on any of
+    # them.
+    $lists.HOST_TRIPLETS = @($triplets | ?{ $_ -match '^[^-]+-(windows|linux|osx)$' })
+
+    # The primary triplet, or the host's own where this builder does not build
+    # the one named.
+    $primary = "$(get-configvalue $config 'primary-triplet',$platform)"
+
+    if (-not $primary -or $primary -notin $triplets) {
+        $primary = "$arch-$(@{ windows = 'windows'; linux = 'linux'; macos = 'osx' }[$platform])"
+    }
+
+    $lists.PRIMARY_TRIPLET = $primary
+
+    $lists.OVERLAY_PORTS = resolve-configpath $(if ($config['overlay-ports']) { "$($config['overlay-ports'])" } else { 'vcpkg-overlay' })
+
+    $lists.MASTER_OVERLAY_PORTS = @(get-masteroverlayconfig (get-configvalue $config 'master-overlay-ports') $lists.OVERLAY_PORTS)
+
+    $fixer = get-configvalue $config 'port-fixer'
+
+    $lists.PORT_FIXER = [PSCustomObject]@{
+        Command        = $(if ($fixer -and $fixer['command']) { "$($fixer['command'])" } else { 'claude' })
+        Attempts       = $(if ($fixer -and $null -ne $fixer['attempts']) { [int]$fixer['attempts'] } else { 3 })
+        TimeoutMinutes = $(if ($fixer -and $fixer['timeout-minutes']) { [double]$fixer['timeout-minutes'] } else { 240 })
+        Model          = $(if ($fixer -and $fixer['model']) { "$($fixer['model'])" } else { '' })
+    }
+
+    $lists
+}
+
+# The master-overlay-ports entries, checked and with their paths resolved.
+function get-masteroverlayconfig($entries, [string]$default_overlay) {
+    if ($null -eq $entries) { return }
+
+    if ($entries -is [System.Collections.IDictionary] -or $entries -is [string]) {
+        throw 'builder.yml: master-overlay-ports has to be a list of ports'
+    }
+
+    $i = 0
+
+    foreach ($entry in $entries) {
+        $where = "master-overlay-ports[$i]"
+
+        assert-configkeys $entry $where 'master-overlay-ports[]'
+
+        foreach ($required in 'port','upstream','branch','ref-var','sha512-var') {
+            if (-not $entry[$required]) { throw "builder.yml: $where has no $required" }
+        }
+
+        if ("$($entry['upstream'])" -notmatch '^https://github\.com/[^/]+/[^/]+?(\.git)?/?$') {
+            throw "builder.yml: $where.upstream has to be a https://github.com/<owner>/<repo> URL"
+        }
+
+        $submodules = @()
+        $j = 0
+
+        foreach ($sub in @($entry['submodules'] | ?{ $null -ne $_ })) {
+            $sub_where = "$where.submodules[$j]"
+
+            assert-configkeys $sub $sub_where 'submodules[]'
+
+            foreach ($required in 'path','upstream','ref-var','sha512-var') {
+                if (-not $sub[$required]) { throw "builder.yml: $sub_where has no $required" }
+            }
+
+            if ("$($sub['upstream'])" -notmatch '^https://github\.com/[^/]+/[^/]+?(\.git)?/?$') {
+                throw "builder.yml: $sub_where.upstream has to be a https://github.com/<owner>/<repo> URL"
+            }
+
+            $submodules += [PSCustomObject]@{
+                Path      = "$($sub['path'])"
+                Upstream  = "$($sub['upstream'])" -replace '(\.git)?/?$',''
+                RefVar    = "$($sub['ref-var'])"
+                Sha512Var = "$($sub['sha512-var'])"
+            }
+
+            $j++
+        }
+
+        $version = $entry['version']
+
+        if ($null -ne $version) {
+            assert-configkeys $version "$where.version" 'version'
+
+            if (-not $version['file'] -or -not $version['pattern']) {
+                throw "builder.yml: $where.version needs both file and pattern"
+            }
+
+            try   { [void][regex]::new("$($version['pattern'])") }
+            catch { throw "builder.yml: $where.version.pattern is not a valid regex: $($_.exception.message)" }
+        }
+
+        [PSCustomObject]@{
+            Port           = "$($entry['port'])"
+            Overlay        = $(if ($entry['overlay']) { resolve-configpath "$($entry['overlay'])" } else { $default_overlay })
+            Upstream       = "$($entry['upstream'])" -replace '(\.git)?/?$',''
+            Branch         = "$($entry['branch'])"
+            RefVar         = "$($entry['ref-var'])"
+            Sha512Var      = "$($entry['sha512-var'])"
+            Submodules     = $submodules
+            VersionFile    = $(if ($version) { "$($version['file'])" })
+            VersionPattern = $(if ($version) { "$($version['pattern'])" })
+            Spec           = $(if ($entry['spec']) { "$($entry['spec'])" })
+        }
+
+        $i++
+    }
+}
+
+# local-build.yml is read from beside it; see read-builderconfig.
+$BUILDER_CONFIG_PATH = $(if ($env:VBAM_BUILDER_CONFIG) { $env:VBAM_BUILDER_CONFIG } else { join-path $PSScriptRoot 'builder.yml' })
+
+$BUILDER_CONFIG = read-builderconfig $BUILDER_CONFIG_PATH
+
+$builder_lists = get-builderlists $BUILDER_CONFIG
+
+# Every list in it as the $script: variable the module has always had. The
+# loop variable is a name no function uses, since it stays at script scope for
+# them to read by mistake; see the note at the top of the file.
+foreach ($builder_list_name in @($builder_lists.keys)) {
+    set-variable -scope script -name $builder_list_name -value $builder_lists[$builder_list_name]
+}
+
+remove-variable builder_lists, builder_list_name
 
 if ($iswindows) {
     $git_bin_dir   = '/progra~1/git/cmd'
@@ -383,9 +602,8 @@ function invoke-git {
     git @args 2>&1 | %{ "$_" }
 }
 
-# The overlay repo, used on every platform.
-$OVERLAY_PORTS  = join-path $REPOS_ROOT vcpkg-overlay
-
+# The overlay repo, used on every platform. $OVERLAY_PORTS is builder.yml's
+# overlay-ports.
 if (-not $env:VCPKG_OVERLAY_PORTS) {
     $env:VCPKG_OVERLAY_PORTS = $OVERLAY_PORTS
 }
@@ -574,7 +792,23 @@ if ($iswindows) {
             $vcvars_cmd = "$script:vcvarsall $($vcvars_args -join ' ')"
             write-verbose "set-vsenv: $vcvars_cmd"
 
-            $output = cmd /c "`"$script:vcvarsall`" $($vcvars_args -join ' ') && set" 2>&1
+            # Without NoDefaultCurrentDirectoryInExePath. VsDevCmd.bat cds into
+            # the Visual Studio Installer directory and runs vswhere.exe from
+            # there by bare name, which that variable forbids, so with it set
+            # vcvarsall prints "'vswhere.exe' is not recognized" -- on stderr,
+            # which the scripts' erroractionpreference makes fatal. Claude Code
+            # sets it in the shells it runs commands in, so this is what the
+            # port fixer's test builds died on, and the variable's own value
+            # comes back for everything else once cmd has run.
+            $saved_nodefault = $env:NoDefaultCurrentDirectoryInExePath
+            $env:NoDefaultCurrentDirectoryInExePath = $null
+
+            try {
+                $output = cmd /c "`"$script:vcvarsall`" $($vcvars_args -join ' ') && set" 2>&1
+            }
+            finally {
+                $env:NoDefaultCurrentDirectoryInExePath = $saved_nodefault
+            }
 
             if ($lastexitcode) {
                 write-error "vcvarsall.bat failed with exit code $lastexitcode" -ea stop
@@ -1369,27 +1603,20 @@ function resolve-triplets {
 }
 
 # The port list a triplet wants: Android takes the cross list, everything else
-# the host's own, the XP target the host's own without libusb or Qt, and the
-# other Windows triplets and macOS the host's own without curl.
-# Callers pass the triplet object or its name.
+# the host's own, the XP target the host's own with builder.yml's xp changes --
+# no libusb, no Qt -- and the other Windows triplets and macOS the host's own
+# without curl. Callers pass the triplet object or its name. Why each of those
+# is what it is, is in builder.yml.
 #
-# libusb arrives as SDL3's libusb feature and nothing else asks for it. It
-# imports CancelIoEx and the condition variable API statically, all four of
-# them Vista or later, and a static import of a function the system has not got
-# stops the binary loading at all rather than failing when it is called -- so
-# the XP build died on startup naming CancelIoEx. They are the only
-# Vista-or-later imports in the whole link. Without the feature SDL keeps its
-# native Windows HID backend, so the raw USB path goes and controller support
-# stays.
-#
-# The emulator's own CMakeLists drops it for the same triplet, from
-# VBAM_TARGET_WINXP. Both have to agree: this list is what the builder
-# pre-builds and publishes, and that one is what a build asks vcpkg for.
+# The XP list has to agree with the emulator's own CMakeLists, which drops the
+# same things for the same triplet, from VBAM_TARGET_WINXP: this list is what
+# the builder pre-builds and publishes, and that one is what a build asks vcpkg
+# for.
 function get-depports([alias('t')][string]$triplet = '') {
     if ($triplet -match '-android$') { return $script:ANDROID_DEP_PORTS }
 
     if ($triplet -match '^x86-mingw') {
-	$ports = $script:DEP_PORTS -replace '^sdl3\[.*\]$', 'sdl3[vulkan]'
+	$ports = set-portspecs $script:DEP_PORTS $script:XP_SPECS
 
 	# Matched on the port name alone: the list holds names, and an entry here
 	# may carry a feature set -- qtbase does -- which would never equal one.
@@ -1397,7 +1624,7 @@ function get-depports([alias('t')][string]$triplet = '') {
     }
 
     # The other Windows triplets and macOS have no curl: the updater downloads
-    # through wxWebRequest or the OS there. See the note above $DEP_PORTS.
+    # through wxWebRequest or the OS there. See no-curl-ports in builder.yml.
     if ($triplet -match '-(windows|mingw|osx)') {
 	return @($script:DEP_PORTS | ?{ ($_ -replace '\[[^\]]+\]','') -notin $script:NO_CURL_PORTS })
     }
@@ -2349,6 +2576,847 @@ function get-taskaction {
 	    " *>> $script:ROOT/logs/$log")
 }
 
+# ── master overlay ports ────────────────────────────────────────────
+#
+# An overlay port pinned to a commit on an upstream branch -- wxwidgets, at
+# wxWidgets master -- moved to that branch's current commit by every daily,
+# tried on the primary triplet before it is published, and handed to Claude
+# Code to fix when that build fails. builder.yml's master-overlay-ports says
+# which ports and where their pins are.
+#
+# Everything here that prints does it with write-host, because the callers keep
+# what these functions return -- a status, a build result -- and plain output
+# would land in that instead of in the log. The scheduled tasks redirect every
+# stream, write-host's included, so the log has all of it either way.
+
+# git, with what it says sent to the log rather than returned.
+function invoke-gitlog {
+    invoke-git @args | %{ write-host $_ }
+}
+
+# set-content ends lines the way the platform does, so a Windows builder
+# rewriting a port file turns every line of it CRLF: the whole file reads as
+# changed, and the overlay ends up carrying both endings depending on which
+# builder got to the update first. Write LF whatever the platform, which is
+# what the overlay's files are.
+#
+# The path is resolved against PowerShell's location, which .NET does not
+# know about, and need not exist yet.
+function set-contentlf([string]$path, [string[]]$lines) {
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+
+    [io.file]::WriteAllText($full, (($lines -join "`n") + "`n"))
+}
+
+# The value in a `set(NAME value)` line of a portfile, or $null.
+function get-cmakevar([string[]]$lines, [string]$name) {
+    foreach ($line in $lines) {
+        if ($line -match ('^\s*set\(' + [regex]::escape($name) + '\s+([^\s)]+)\s*\)')) { return $matches[1] }
+    }
+}
+
+# Replace the value in a `set(NAME value)` line, leaving the spacing that lines
+# the values up alone. By name, so the order the pins sit in does not matter and
+# nothing here has to count lines in the portfile.
+function set-cmakevar([string[]]$lines, [string]$name, [string]$value) {
+    @($lines | %{
+        $_ -replace ('^(\s*set\(' + [regex]::escape($name) + '\s+)\S+(\).*)$'),
+                    ('${1}' + $value + '${2}')
+    })
+}
+
+# A port's vcpkg.json with its version moved on: "version" is <upstream>-<n>,
+# n starting again at 1 when the upstream version changes and counting up
+# otherwise, so every update is a new version. With no upstream version -- none
+# configured, or none read -- the one there is kept and n still counts up. Only
+# the first "version" key is touched, which in a port's manifest is the port's
+# own.
+function update-portversion([string[]]$lines, [string]$upstream_version) {
+    $done = $false
+
+    @($lines | %{
+        if (-not $done -and $_ -match '^(\s*"version"\s*:\s*")([^"-]+)-(\d+)(".*)$') {
+            $done    = $true
+            $version = $(if ($upstream_version) { $upstream_version } else { $matches[2] })
+            $n       = $(if ($matches[2] -ne $version) { 1 } else { [int]$matches[3] + 1 })
+
+            $matches[1] + $version + '-' + $n + $matches[4]
+        }
+        else { $_ }
+    })
+}
+
+# The owner/repo of a GitHub URL.
+function get-githubrepo([string]$url) {
+    if ($url -match '^https://github\.com/([^/]+/[^/]+?)(\.git)?/?$') { $matches[1] }
+}
+
+# The commit a branch of an upstream repository is at, or $null.
+#
+# Which commit, rather than what <branch>.tar.gz happens to contain. The archive
+# of a branch is regenerated for whatever that branch points at when it is asked
+# for, so a SHA512 taken here was only true until the next commit landed
+# upstream -- and the port is not built until hours later. On 2026-09-28 master
+# moved in between and every triplet failed on "download had an unexpected
+# hash" before a single file was compiled. The archive of a commit is the same
+# bytes every time, so pinning the port to one makes the pair it records stay
+# true.
+#
+# ls-remote rather than the API: no token, no rate limit, and git is already
+# here. --heads keeps a tag of the same name out of it.
+function get-upstreamhead([string]$upstream, [string]$branch) {
+    $sha = @(invoke-git ls-remote --heads "$upstream.git" $branch |
+             %{ ($_ -split '\s+')[0] } | ?{ $_ -match '^[0-9a-f]{40}$' })
+
+    if ($lastexitcode -ne 0 -or -not $sha) { return $null }
+
+    $sha[0]
+}
+
+# The commit an upstream commit records for one of its submodules, or $null.
+#
+# The submodule is a gitlink, so the source archive has an empty directory
+# where it should be and the commit lives only in the tree. ls-remote cannot
+# read a tree, so this asks the API, which answers for a public repository
+# without a token.
+function get-submodulesha([string]$upstream, [string]$sha, [string]$path) {
+    $url = "https://api.github.com/repos/$(get-githubrepo $upstream)/contents/$path" + "?ref=$sha"
+
+    try {
+        $info = (iwr -usebasicparsing $url).content | convertfrom-json
+    }
+    catch {
+        write-warning "could not read $path at ${sha}: $($_.exception.message)"
+        return $null
+    }
+
+    if ($info.type -ne 'submodule' -or $info.sha -notmatch '^[0-9a-f]{40}$') {
+        write-warning "$path at $sha is not a submodule pointer"
+        return $null
+    }
+
+    $info.sha
+}
+
+# The SHA512 of an upstream commit's source archive, which is what vcpkg checks
+# the download against; $null if it could not be fetched.
+#
+# Not curl: Windows PowerShell aliases that to invoke-webrequest, which has no
+# -LO, so this died on a parameter it never saw the moment the scheduled tasks
+# moved off pwsh. invoke-webrequest is the one spelling both shells agree on.
+# An absolute path, since -outfile resolves against the process directory and
+# not the PowerShell one.
+function get-archivesha512([string]$upstream, [string]$sha, [string]$dir) {
+    ni -it dir $dir -force -ea ignore | out-null
+
+    $file = join-path (convert-path $dir) "$sha.tar.gz"
+
+    try {
+        iwr -usebasicparsing "$upstream/archive/$sha.tar.gz" -outfile $file
+
+        (get-filehash -a sha512 $file).hash.tolower()
+    }
+    catch {
+        write-warning "could not download $upstream/archive/$sha.tar.gz: $($_.exception.message)"
+        $null
+    }
+    finally {
+        ri $file -force -ea ignore
+    }
+}
+
+# The version upstream gives at a commit: the first group of the pattern,
+# matched against the file at that commit. Read at the pinned commit, not at
+# the branch, or the version recorded can be one from a commit the port does
+# not build. $null if it could not be read.
+function get-upstreamversion([string]$upstream, [string]$sha, [string]$file, [string]$pattern) {
+    $url = "https://raw.githubusercontent.com/$(get-githubrepo $upstream)/$sha/$file"
+
+    try {
+        $content = (iwr -usebasicparsing $url).content
+    }
+    catch {
+        write-warning "could not read $url`: $($_.exception.message)"
+        return $null
+    }
+
+    $match = [regex]::match("$content", $pattern)
+
+    if ($match.success -and $match.groups.count -gt 1 -and $match.groups[1].value) { $match.groups[1].value }
+}
+
+# Where a master overlay port's update is worked on: the worktree it is made
+# in, the test build's trees and logs, and what the fixer is given and says.
+# Under TEMP, which set-buildtemp keeps inside the tree Defender leaves alone.
+# Short, because the test build's buildtrees go under it and wxWidgets' paths
+# are long already.
+function get-masterportdir([string]$port) {
+    join-path ([IO.Path]::GetFullPath($env:TEMP)) "mp-$port"
+}
+
+# The spec the port is tried with on a triplet: builder.yml's, else what that
+# triplet's list asks for, else the port bare.
+function get-masterportspec($entry, [string]$triplet) {
+    if ($entry.Spec) { return $entry.Spec }
+
+    $spec = @(@(get-depports $triplet) + @(get-hostdepports $triplet) |
+              ?{ ($_ -replace '\[[^\]]+\]','') -eq $entry.Port }) | select-object -first 1
+
+    if ($spec) { $spec } else { $entry.Port }
+}
+
+# Build a port out of an overlay on one triplet, against what is already
+# installed for that triplet, and say whether it built.
+#
+# vcpkg build, not install: it builds the one port and installs nothing, taking
+# the dependencies from the tree as they are, so a test of the port leaves the
+# tree the daily is about to upgrade exactly as it found it. Its buildtrees and
+# packages go under the port's own directory rather than the tree's, where they
+# would collide with the daily building the same port later and leave the
+# failed build's logs for the next run to overwrite.
+#
+# vcpkg build refuses a port that is installed already, which on a builder it
+# always is, so it builds against an install root of its own: see
+# new-testinstallroot.
+#
+# The overlay is swapped in through VCPKG_OVERLAY_PORTS only after
+# enter-buildenv, which points the overlay triplets at the main overlay's
+# triplet directories by way of that variable. The default toolkit's tree:
+# that is the one a triplet without a toolkit asked for builds in.
+#
+# -noupdate leaves the vcpkg and overlay checkouts alone, which enter-buildenv
+# otherwise pulls on its first call in a process. That is for the helper script
+# the fixer runs, a process of its own each time, under a daily that has
+# already pulled them.
+#
+# Returns Success, the log of vcpkg's output, and where vcpkg's own logs are.
+# DepsMissing says the build never started because a dependency is not
+# installed in the tree -- a builder that has not built the triplet yet -- which
+# is nothing a change to the port could fix.
+function test-overlayport {
+    param(
+        [parameter(mandatory)][string]$port,
+        [parameter(mandatory)][string]$overlay,
+        [string]$triplet = $script:PRIMARY_TRIPLET,
+        [string]$spec,
+        [string]$work_dir,
+        [string]$log,
+        [switch]$noupdate
+    )
+
+    if (-not $spec)     { $spec     = get-masterportspec ([PSCustomObject]@{ Port = $port; Spec = $null }) $triplet }
+    if (-not $work_dir) { $work_dir = get-masterportdir $port }
+
+    $work_dir = [IO.Path]::GetFullPath($work_dir)
+
+    ni -it dir $work_dir -force -ea ignore | out-null
+
+    $buildtrees = join-path $work_dir 'buildtrees'
+    $packages   = join-path $work_dir 'packages'
+    $installed  = join-path $work_dir 'installed'
+
+    if (-not $log) { $log = join-path $work_dir 'build.log' }
+
+    $log = [IO.Path]::GetFullPath($log)
+
+    # A fresh start each time: the logs left in buildtrees are what the fixer
+    # reads, and one left over from an earlier build would be read as this one.
+    foreach ($dir in $buildtrees, $packages, $installed) {
+        if (test-path $dir) { ri -r -fo $dir -ea ignore }
+    }
+
+    $saved_overlay = $env:VCPKG_OVERLAY_PORTS
+    $ok            = $false
+    $deps_missing  = $false
+
+    try {
+        if ($noupdate) { $script:updated_toolkits[''] = $true }
+
+        enter-buildenv $triplet ''
+
+        $env:VCPKG_OVERLAY_PORTS = $overlay
+
+        $host_triplet = get-hosttriplet
+
+        new-testinstallroot -from (join-path $env:VCPKG_ROOT 'installed') -to $installed `
+            -triplets @($triplet, $host_triplet) -port $port -triplet $triplet
+
+        write-host "INFO: building $spec for $triplet from $overlay; output in $log"
+
+        # Into the log as it goes, not only at the end: a build is long, and
+        # one that hangs should say how far it got.
+        $lines = @(invoke-vcpkg build $spec --triplet $triplet --host-triplet $host_triplet `
+                       "--x-install-root=$installed" "--x-buildtrees-root=$buildtrees" `
+                       "--x-packages-root=$packages" 2>&1 |
+                   %{ $line = "$_"; write-host $line; $line })
+
+        $ok = $lastexitcode -eq 0
+
+        [IO.File]::WriteAllLines($log, [string[]]$lines)
+
+        if (-not $ok) {
+            # What vcpkg says, as of 2026-12: "The build command requires all
+            # dependencies to be already installed. The following dependencies
+            # are missing:", then the list.
+            $deps_missing = [bool]@($lines | ?{ $_ -match 'requires all dependencies to be already installed|following dependencies are missing' })
+        }
+    }
+    finally {
+        $env:VCPKG_OVERLAY_PORTS = $saved_overlay
+
+        exit-buildenv
+
+        # Links into the real tree and a copy of its database, of no use to
+        # anyone once the build is over.
+        if (test-path $installed) { ri -r -fo $installed -ea ignore }
+    }
+
+    write-host "INFO: $spec for $triplet $(if ($ok) { 'built' } else { 'failed to build' })."
+
+    [PSCustomObject]@{
+        Success     = $ok
+        DepsMissing = $deps_missing
+        Spec        = $spec
+        Triplet     = $triplet
+        Log         = $log
+        BuildTrees  = join-path $buildtrees $port
+    }
+}
+
+# An install root for a test build: the tree's own, without the port.
+#
+# A copy of the tree's database -- installed/vcpkg, a few megabytes -- and hard
+# links to every file installed for the triplets the build reads, the target
+# and the host, so it takes seconds rather than copying gigabytes. Then the port
+# is removed from it, which is what vcpkg build needs and what keeps the old
+# port's headers out of the new one's way. Removing unlinks the link and leaves
+# the tree's own file alone, and nothing else vcpkg does to an install root
+# writes into a file it did not make; the database, which it rewrites, is the
+# one thing copied.
+#
+# Where the filesystem has no hard links, the files are copied instead.
+function new-testinstallroot {
+    param(
+        [parameter(mandatory)][string]$from,
+        [parameter(mandatory)][string]$to,
+        [string[]]$triplets,
+        [string]$port,
+        [string]$triplet
+    )
+
+    $seps = [char[]]@('/', '\')
+    $from = [IO.Path]::GetFullPath($from).TrimEnd($seps)
+    $to   = [IO.Path]::GetFullPath($to).TrimEnd($seps)
+
+    # The clearing and the remove below must never reach the tree itself:
+    # neither the same directory nor one inside the other.
+    $sep = [IO.Path]::DirectorySeparatorChar
+
+    if ($to -ieq $from -or "$to$sep".StartsWith("$from$sep", 'OrdinalIgnoreCase') -or
+                           "$from$sep".StartsWith("$to$sep", 'OrdinalIgnoreCase')) {
+        throw "new-testinstallroot: $to is the tree's own install root, or overlaps it"
+    }
+
+    if (test-path $to) { ri -r -fo $to }
+
+    ni -it dir $to -force | out-null
+
+    if (test-path (join-path $from 'vcpkg')) {
+        copy-item -recurse (join-path $from 'vcpkg') $to
+    }
+
+    foreach ($t in @($triplets | ?{ $_ } | select-object -unique)) {
+        $src = join-path $from $t
+
+        if (-not (test-path $src)) { continue }
+
+        $src = (resolve-path $src).providerpath
+
+        foreach ($file in [IO.Directory]::GetFiles($src, '*', 'AllDirectories')) {
+            $target = join-path (join-path $to $t) $file.Substring($src.Length + 1)
+            $dir    = [IO.Path]::GetDirectoryName($target)
+
+            if (-not [IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+
+            try   { new-item -itemtype hardlink -path $target -value $file -ea stop | out-null }
+            catch { [IO.File]::Copy($file, $target) }
+        }
+    }
+
+    if ($port -and $triplet) {
+        $lines = @(invoke-vcpkg remove "${port}:$triplet" --recurse "--x-install-root=$to" 2>&1 | %{ "$_" })
+
+        if ($lastexitcode -ne 0) { $lines | %{ write-host $_ } }
+    }
+}
+
+# Where the fixer's command is, or $null: on PATH, or else in ~/.local/bin,
+# which is where Claude Code's own installer puts claude on every platform. A
+# shell profile is what usually puts that directory on PATH, and the scheduled
+# tasks run without one -- the daily found no claude there while every prompt
+# did.
+function get-fixercommand($fixer) {
+    $found = @(get-command $fixer.Command -commandtype application -ea ignore)[0]
+
+    if ($found) { return $found.source }
+
+    $home_dir = $(if ($env:HOME) { $env:HOME } else { $env:USERPROFILE })
+
+    if (-not $home_dir -or [IO.Path]::IsPathRooted($fixer.Command)) { return $null }
+
+    foreach ($name in @($fixer.Command) + @(if ($iswindows) { "$($fixer.Command).exe", "$($fixer.Command).cmd" })) {
+        $candidate = join-path (join-path $home_dir '.local/bin') $name
+
+        if (test-path $candidate -pathtype leaf) { return (resolve-path $candidate).providerpath }
+    }
+
+    $null
+}
+
+# What the fixer is told. Everything it needs is in here: it starts with no
+# memory of anything, and nobody is there to answer a question.
+function get-portfixerprompt {
+    param(
+        [parameter(mandatory)]$entry,
+        [parameter(mandatory)][string]$worktree,
+        [parameter(mandatory)]$result,
+        [string]$old_sha,
+        [string]$new_sha,
+        [string]$remote = 'origin',
+        [string]$branch = 'master',
+        [int]$attempt = 1,
+        [int]$attempts = 1
+    )
+
+    $shell  = (get-process -id $PID).path
+    $script = join-path $PSScriptRoot 'test-overlay-port.ps1'
+    $port   = $entry.Port
+
+    $build = "& `"$shell`" -noprofile -executionpolicy bypass -file `"$script`" -port $port " +
+             "-overlay `"$worktree`" -triplet $($result.Triplet) -spec `"$($result.Spec)`""
+
+    $earlier = $(if ($attempt -gt 1) {
+        "`nEarlier attempts at this did not leave a passing build. What they committed is in the history; " +
+        "keep what is right in it and fix the rest.`n"
+    })
+
+    @"
+You are running unattended on a build machine, started by the daily vcpkg builder, to fix the vcpkg overlay port ``$port``, which no longer builds. Nobody is watching: do not ask questions. Fix it, or end by explaining why you could not.
+
+## What changed
+
+The builder moved ``$port`` from $($entry.Upstream) $($entry.Branch) commit $old_sha to $new_sha. The upstream changes are at $($entry.Upstream)/compare/$old_sha...$new_sha. That update is the last commit in this repository; keep it.
+
+## Where
+
+The current directory, $worktree, is a git worktree of the overlay repository $($entry.Overlay), detached at that commit. The port is in ``$port/``. Change what the port needs -- its patches, portfile.cmake, vcpkg.json -- and nothing outside ``$port/`` unless the fix really needs it. A patch that no longer applies, or that upstream has made unnecessary, is the usual cause: rework it against the new upstream source, keeping what it is for, in the same format as the port's other patch files. Upstream's source at the new commit is under $($result.BuildTrees) once a build has extracted it, and on GitHub.
+
+## The failed build
+
+$($result.Spec) for $($result.Triplet). vcpkg's output is in $($result.Log), and its own logs are in $($result.BuildTrees).
+
+Build again after each change with exactly this PowerShell command, which exits 0 only when the build succeeds (from a POSIX shell, run it through powershell or pwsh with -command):
+
+    $build
+
+It builds the port against the dependencies already installed and installs nothing. Do not run vcpkg install, remove or upgrade, and do not change the vcpkg trees under $($script:REPOS_ROOT): other builds use them.
+
+## When the build passes
+
+1. Commit your change with ``git commit -s``. The message is "$port`: <what you fixed>", then a paragraph saying what broke and why the fix is right, then the trailer line ``Assisted-By: <your model's name, e.g. Claude Opus 5.5> <noreply@anthropic.com>``. Never a Co-Authored-By trailer.
+2. Push it with the update commit under it: ``git push $remote HEAD:$branch``. If that is rejected, ``git pull --rebase $remote $branch``, build again, and push again.
+
+Never push anything the build has not passed. If you cannot make it pass, leave your work unpushed and end by saying what is wrong.
+$earlier
+This is attempt $attempt of $attempts.
+"@
+}
+
+# Start the fixer on a port that failed to build, and wait for it to finish
+# or time out. Says whether it ran to the end and exited 0, which is only that
+# it thinks it is done: the caller builds the port again to find out.
+#
+# Claude Code in batch mode, -p, with the prompt on stdin, in the worktree,
+# under the account the builder runs as -- its login is whatever that account
+# has. --dangerously-skip-permissions because a permission prompt in a
+# scheduled task is a session that waits for nobody until it times out.
+#
+# Started with nothing of a Claude Code session the builder may itself be
+# running in: CLAUDECODE makes the CLI refuse to start as a nested session,
+# and the rest would point it at the parent's ports and settings.
+function invoke-portfixer {
+    param(
+        [parameter(mandatory)]$entry,
+        [parameter(mandatory)][string]$worktree,
+        [parameter(mandatory)]$result,
+        [string]$old_sha,
+        [string]$new_sha,
+        [string]$remote = 'origin',
+        [string]$branch = 'master',
+        [int]$attempt = 1,
+        $fixer = $script:PORT_FIXER
+    )
+
+    $exe = get-fixercommand $fixer
+
+    if (-not $exe) {
+        write-warning "$($fixer.Command) is not installed here, so nothing can fix $($entry.Port)"
+        return $false
+    }
+
+    $work_dir = get-masterportdir $entry.Port
+
+    ni -it dir $work_dir -force -ea ignore | out-null
+
+    $prompt_file = join-path $work_dir "fixer-$attempt-prompt.md"
+    $out_file    = join-path $work_dir "fixer-$attempt-out.txt"
+    $err_file    = join-path $work_dir "fixer-$attempt-err.txt"
+
+    $prompt = get-portfixerprompt -entry $entry -worktree $worktree -result $result `
+                  -old_sha $old_sha -new_sha $new_sha -remote $remote -branch $branch `
+                  -attempt $attempt -attempts $fixer.Attempts
+
+    [IO.File]::WriteAllText($prompt_file, $prompt)
+
+    $fixer_args = @('-p', '--dangerously-skip-permissions', '--output-format', 'text')
+
+    if ($fixer.Model) { $fixer_args += '--model', $fixer.Model }
+
+    write-host ("INFO: starting $($fixer.Command) to fix $($entry.Port), attempt $attempt of " +
+                "$($fixer.Attempts), for up to $($fixer.TimeoutMinutes) minutes; prompt in $prompt_file")
+
+    $scrubbed = @{}
+
+    foreach ($var in @(gci env: | ?{ $_.name -match '^CLAUDE_?CODE' -or $_.name -eq 'CLAUDECODE' })) {
+        $scrubbed[$var.name] = $var.value
+        ri "env:$($var.name)"
+    }
+
+    try {
+        $proc = start-process -filepath $exe -argumentlist $fixer_args -workingdirectory $worktree `
+                    -redirectstandardinput $prompt_file -redirectstandardoutput $out_file `
+                    -redirectstandarderror $err_file -nonewwindow -passthru
+
+        # Windows PowerShell only fills in ExitCode for a process whose handle
+        # was asked for while it ran.
+        [void]$proc.Handle
+    }
+    finally {
+        $scrubbed.getenumerator() | %{ set-item "env:$($_.key)" $_.value }
+    }
+
+    $finished = $proc.WaitForExit([int][math]::min([int]::maxvalue, [double]$fixer.TimeoutMinutes * 60000))
+
+    if (-not $finished) {
+        write-warning "$($fixer.Command) was still running after $($fixer.TimeoutMinutes) minutes; stopping it"
+
+        if ($iswindows) { taskkill /t /f /pid $proc.Id 2>&1 | out-null }
+        else            { $proc.Kill($true) }
+
+        $proc.WaitForExit(60000) | out-null
+    }
+
+    foreach ($file in $out_file, $err_file) {
+        if (test-path $file) { gc $file | %{ write-host "$($fixer.Command): $_" } }
+    }
+
+    $ok = $finished -and $proc.ExitCode -eq 0
+
+    if ($finished -and -not $ok) { write-warning "$($fixer.Command) exited with $($proc.ExitCode)" }
+
+    $ok
+}
+
+# Take a worktree out of the overlay, whatever state it was left in.
+function remove-overlayworktree([string]$overlay, [string]$worktree) {
+    if (test-path $worktree) {
+        invoke-git -C $overlay worktree remove --force $worktree | out-null
+
+        if (test-path $worktree) { ri -r -fo $worktree -ea ignore }
+    }
+
+    invoke-git -C $overlay worktree prune | out-null
+}
+
+# Push a worktree's HEAD to the overlay's branch.
+#
+# Every builder runs the update, so another can have pushed between this one's
+# fetch and here, which leaves a non-fast-forward. If what it pushed is this
+# same commit's pins there is nothing left to publish; otherwise rebase onto
+# it and try again rather than failing the daily over a lost race.
+#
+# Returns 'pushed', 'superseded' when another builder had already published
+# the same update, or 'failed'.
+function publish-overlayworktree([string]$worktree, $entry, [string]$sha, [string]$remote, [string]$branch) {
+    foreach ($try in 1..3) {
+        invoke-gitlog -C $worktree push $remote "HEAD:refs/heads/$branch"
+
+        if ($lastexitcode -eq 0) { return 'pushed' }
+
+        write-host "INFO: push rejected, fetching $remote/$branch to see why ($try)."
+
+        invoke-gitlog -C $worktree fetch $remote
+
+        $theirs = get-cmakevar @(invoke-git -C $worktree show "$remote/${branch}:$($entry.Port)/portfile.cmake") $entry.RefVar
+
+        if ($theirs -eq $sha) { return 'superseded' }
+
+        invoke-gitlog -C $worktree rebase "$remote/$branch"
+
+        if ($lastexitcode -ne 0) {
+            invoke-gitlog -C $worktree rebase --abort
+            write-warning "the $($entry.Port) update does not rebase onto $remote/$branch"
+            return 'failed'
+        }
+    }
+
+    'failed'
+}
+
+# Move a master overlay port to its upstream branch's current commit, try it on
+# the primary triplet, have it fixed if it fails, and publish it once it
+# builds. The entry is one of get-masteroverlayports.
+#
+# The work is done in a worktree of the overlay, detached at the overlay
+# branch's tip, and never in the overlay checkout itself: that is what the
+# nightly and the rest of this daily build from, and an update that has not
+# been shown to build has no business in it. It also keeps the overlay's lock
+# down to the few git commands that touch the checkout, instead of the hours a
+# build and a fix can take. The checkout is pulled once the update is pushed.
+#
+# The submodules are pinned with the port, to the commits upstream itself
+# records for them, so a pin left a few days behind is still a set that goes
+# together. All of them or none: moving the port and leaving the submodules
+# where they were is the mismatch the pinning exists to stop, so a submodule
+# that cannot be resolved abandons the update and leaves the port at the
+# consistent set it already had.
+#
+# A build that fails goes to the fixer, up to builder.yml's attempts, each
+# followed by a build of this function's own: the fixer pushes what it thinks
+# works, and this decides whether it does. When none of them builds the update
+# is dropped -- the overlay keeps the pins it had and the daily builds those --
+# and the last state of the worktree is kept on the overlay branch
+# master-update-failed/<port> for a person to pick up.
+#
+# update-master-overlay-port is the name to call it by, and an alias: a
+# function's own name may not have a hyphen in its noun without every import
+# of the module warning about it, and an alias's may.
+#
+# Returns 'current' when the port is already at the branch's commit, 'updated'
+# when the update was published (or another builder had just published the
+# same one), 'failed' when it was dropped, and 'skipped' when it could not be
+# tried at all -- the branch or a submodule unresolved, a download failing.
+function update-masteroverlayport {
+    param(
+        [parameter(mandatory)]$entry,
+        [string]$triplet = $script:PRIMARY_TRIPLET,
+        # Publish without the test build, as the daily did before there was one.
+        [switch]$notest,
+        $fixer = $script:PORT_FIXER
+    )
+
+    $port    = $entry.Port
+    $overlay = $entry.Overlay
+
+    write-host "INFO: updating overlay port $port to $($entry.Upstream) $($entry.Branch)."
+
+    $sha = get-upstreamhead $entry.Upstream $entry.Branch
+
+    if (-not $sha) {
+        write-warning "could not resolve $($entry.Upstream) $($entry.Branch); leaving $port alone"
+        return 'skipped'
+    }
+
+    $work_dir = get-masterportdir $port
+    $worktree = join-path $work_dir 'overlay'
+
+    # The overlay checkout's own upstream branch, which is where the update
+    # goes.
+    $tracking = "$(invoke-git -C $overlay rev-parse --abbrev-ref --symbolic-full-name '@{u}')".trim()
+
+    if ($lastexitcode -ne 0 -or $tracking -notmatch '^([^/]+)/(.+)$') { $tracking = 'origin/master' }
+
+    $tracking -match '^([^/]+)/(.+)$' | out-null
+    $remote = $matches[1]
+    $branch = $matches[2]
+
+    $lock = lock-git $overlay
+
+    try {
+        invoke-gitlog -C $overlay fetch $remote
+
+        remove-overlayworktree $overlay $worktree
+
+        ni -it dir $work_dir -force -ea ignore | out-null
+
+        invoke-gitlog -C $overlay worktree add --detach $worktree "$remote/$branch"
+
+        $added = $lastexitcode -eq 0
+    }
+    finally {
+        unlock-git $lock
+    }
+
+    if (-not $added) {
+        write-warning "could not make a worktree of $overlay; leaving $port alone"
+        return 'skipped'
+    }
+
+    $status = 'skipped'
+
+    try {
+        $portfile_path = join-path $worktree "$port/portfile.cmake"
+        $manifest_path = join-path $worktree "$port/vcpkg.json"
+
+        $portfile = @(gc $portfile_path)
+        $old_sha  = get-cmakevar $portfile $entry.RefVar
+
+        if (-not $old_sha) {
+            write-warning "$portfile_path has no set($($entry.RefVar) ...) to update; leaving $port alone"
+            return $status
+        }
+
+        # Every builder runs this, so pick up whichever one got here first.
+        if ($old_sha -eq $sha) {
+            write-host "INFO: $port is already at $($entry.Branch) $sha."
+            $status = 'current'
+            return $status
+        }
+
+        # Resolved and downloaded only once there is something to record. Most
+        # nights another builder has already pushed this commit, or the
+        # branch has not moved at all, and neither wants twenty megabytes
+        # fetched to find out.
+        $pins = @([PSCustomObject]@{ Upstream = $entry.Upstream; Sha = $sha; RefVar = $entry.RefVar; Sha512Var = $entry.Sha512Var })
+
+        foreach ($sub in @($entry.Submodules)) {
+            $sub_sha = get-submodulesha $entry.Upstream $sha $sub.Path
+
+            if (-not $sub_sha) {
+                write-warning "leaving $port at its current pins"
+                return $status
+            }
+
+            $pins += [PSCustomObject]@{ Upstream = $sub.Upstream; Sha = $sub_sha; RefVar = $sub.RefVar; Sha512Var = $sub.Sha512Var }
+        }
+
+        foreach ($pin in $pins) {
+            $hash = get-archivesha512 $pin.Upstream $pin.Sha (join-path $work_dir 'downloads')
+
+            if (-not $hash) {
+                write-warning "leaving $port at its current pins"
+                return $status
+            }
+
+            # A commit says which source and a hash says the bytes it arrives
+            # as, and any one of them out of step with the rest is a port that
+            # cannot build.
+            $portfile = set-cmakevar $portfile $pin.RefVar    $pin.Sha
+            $portfile = set-cmakevar $portfile $pin.Sha512Var $hash
+        }
+
+        set-contentlf $portfile_path $portfile
+
+        $upstream_version = $null
+
+        if ($entry.VersionFile) {
+            $upstream_version = get-upstreamversion $entry.Upstream $sha $entry.VersionFile $entry.VersionPattern
+
+            # Better the port keep the version it has than take one nothing
+            # parsed.
+            if (-not $upstream_version) {
+                write-warning "could not read the version from $($entry.VersionFile); keeping the port's"
+            }
+        }
+
+        set-contentlf $manifest_path (update-portversion @(gc $manifest_path) $upstream_version)
+
+        invoke-gitlog -C $worktree commit -a --signoff -m "${port}: update master commit + bump ver"
+
+        if ($lastexitcode -ne 0) {
+            write-warning "could not commit the $port update"
+            return $status
+        }
+
+        if (-not $notest) {
+            $spec   = get-masterportspec $entry $triplet
+            $result = test-overlayport -port $port -overlay $worktree -triplet $triplet -spec $spec -work_dir $work_dir
+
+            if (-not $result.Success -and $result.DepsMissing) {
+                write-warning ("$triplet does not have $port's dependencies installed to test against; " +
+                               "publishing the update untried, as the daily did before it tried them")
+            }
+            else {
+                $attempt = 0
+
+                # A builder without the fixer drops a failed update at once.
+                $have_fixer = [bool](get-fixercommand $fixer)
+
+                if (-not $result.Success -and -not $have_fixer) {
+                    write-warning "$($fixer.Command) is not installed here, so nothing can fix $port"
+                }
+
+                while (-not $result.Success -and $have_fixer -and $attempt -lt $fixer.Attempts) {
+                    $attempt++
+
+                    invoke-portfixer -entry $entry -worktree $worktree -result $result `
+                        -old_sha $old_sha -new_sha $sha -remote $remote -branch $branch `
+                        -attempt $attempt -fixer $fixer | out-null
+
+                    $result = test-overlayport -port $port -overlay $worktree -triplet $triplet -spec $spec `
+                                  -work_dir $work_dir -log (join-path $work_dir "build-after-fix-$attempt.log")
+                }
+
+                if (-not $result.Success) {
+                    invoke-gitlog -C $overlay branch -f "master-update-failed/$port" (invoke-git -C $worktree rev-parse HEAD)
+
+                    write-warning ("the $port update to $($entry.Branch) $sha does not build on $triplet" +
+                                   $(if ($attempt) { " after $attempt fix attempt(s)" }) +
+                                   "; keeping the pins it had. The update is on the overlay branch " +
+                                   "master-update-failed/$port, and the build's logs are in $work_dir.")
+
+                    $status = 'failed'
+                    return $status
+                }
+            }
+        }
+
+        $published = publish-overlayworktree $worktree $entry $sha $remote $branch
+
+        if ($published -eq 'failed') {
+            write-warning "could not push the $port update to $remote/$branch"
+            $status = 'failed'
+            return $status
+        }
+
+        if ($published -eq 'superseded') {
+            write-host "INFO: another builder published $port at $sha first."
+        }
+        else {
+            write-host "INFO: published $port at $($entry.Branch) $sha."
+        }
+
+        $status = 'updated'
+
+        # The checkout the builds use, brought up to what was just pushed.
+        $lock = lock-git $overlay
+
+        try {
+            invoke-gitlog -C $overlay pull --rebase --autostash
+        }
+        finally {
+            unlock-git $lock
+        }
+
+        $status
+    }
+    finally {
+        # A failed update's worktree goes too: its commit is on the branch
+        # above and its logs are not in it.
+        remove-overlayworktree $overlay $worktree
+    }
+}
+
 # What the module knows, as functions.
 #
 # These were exported variables, which is no way to hand anyone a value:
@@ -2382,6 +3450,10 @@ function get-androidportnames  { $script:ANDROID_DEP_PORT_NAMES }
 function get-allportnames      { $script:ALL_DEP_PORT_NAMES }
 function get-hosttools         { $script:HOST_DEP_PORTS }
 function get-hosttoolnames     { $script:HOST_DEP_PORT_NAMES }
+function get-primarytriplet    { $script:PRIMARY_TRIPLET }
+function get-masteroverlayports { $script:MASTER_OVERLAY_PORTS }
+function get-portfixer         { $script:PORT_FIXER }
+function get-builderconfigpath { $script:BUILDER_CONFIG_PATH }
 
 # Short names for a prompt, where a name is being typed rather than read. A
 # script keeps the full one: it is read far more often than it is written, and
@@ -2425,6 +3497,8 @@ set-alias -force gbh     get-buildhosts
 set-alias -force gtk     get-toolkits
 set-alias -force gqf     get-qtfeatures
 
+set-alias -force update-master-overlay-port update-masteroverlayport
+
 export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-hosttriplet, `
 		              get-depports,get-hostdepports,get-hostports,get-plannedfeatures, `
 		              update-hosttools,remove-stalepackages,get-dependgraph,get-dependents, `
@@ -2438,7 +3512,10 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              get-toolkits,get-overlayports,get-lowdiskgb, `
 		              get-qtfeatures,get-commonqtfeatures,get-androidqtfeatures, `
 		              get-xpskipports,get-portnames,get-androidportnames,get-allportnames, `
-		              get-hosttools,get-hosttoolnames `
+		              get-hosttools,get-hosttoolnames,get-primarytriplet,get-masteroverlayports, `
+		              get-portfixer,get-builderconfigpath,get-builderlists,read-builderconfig, `
+		              get-builderplatform,get-builderarch,update-masteroverlayport,test-overlayport, `
+		              set-contentlf `
 		    -alias vcpkg,ebe,xbe,rt,ght,gdp,ghdp,ghp,gpf,uht,gpstamp,sbl,cfsl,tpn, `
 		           grp,twr,gglp,tgl,gvt,gfs,sfs,gta,iv,ig,uco,lkg,ulg, `
-		           gr,grr,gt,gat,gbh,gtk,gqf
+		           gr,grr,gt,gat,gbh,gtk,gqf,update-master-overlay-port

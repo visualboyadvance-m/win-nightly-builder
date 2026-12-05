@@ -796,6 +796,41 @@ describe 'set-vsenv' -skip:(-not $script:has_vsenv) {
         }
     }
 
+    # ── NoDefaultCurrentDirectoryInExePath ──────────────────────────
+    describe 'NoDefaultCurrentDirectoryInExePath' {
+        # Claude Code sets it in the shells it runs commands in, and with it
+        # set VsDevCmd.bat cannot run vswhere.exe from the directory it cds
+        # into, so a test build started by the port fixer died in vcvarsall.
+
+        beforeeach { reset_vsenv }
+        aftereach  { $env:NoDefaultCurrentDirectoryInExePath = $null; reset_vsenv }
+
+        it 'runs vcvarsall without it' {
+            $env:NoDefaultCurrentDirectoryInExePath = '1'
+
+            # What vcvarsall saw, handed back as a variable set-vsenv applies.
+            invoke_vsenv x64 -extra_lines @('SEEN_NODEFAULT=[%NoDefaultCurrentDirectoryInExePath%]')
+
+            $env:SEEN_NODEFAULT | should -be '[]'
+        }
+
+        it 'leaves it as it was once vcvarsall has run' {
+            $env:NoDefaultCurrentDirectoryInExePath = '1'
+
+            invoke_vsenv x64
+
+            $env:NoDefaultCurrentDirectoryInExePath | should -be '1'
+        }
+
+        it 'does not set it where it was not set' {
+            $env:NoDefaultCurrentDirectoryInExePath = $null
+
+            invoke_vsenv x64
+
+            $env:NoDefaultCurrentDirectoryInExePath | should -benullorempty
+        }
+    }
+
     # ── Verbose Output ──────────────────────────────────────────────
     describe 'Verbose Output' {
 
@@ -2989,7 +3024,14 @@ describe 'get-dependspecs' {
             'qtbase[gui, pcre2]: pcre2, qtbase:host, zlib'
         )
 
-        @(dependspecs $out 'arm64-android' 'x64-linux' | sort-object) | should -be @(
+        # Sorted ordinally. sort-object's culture order is not the same in the
+        # two editions, even for the invariant culture: .NET Framework's
+        # ignores the hyphen, and puts vcpkg-cmake: after vcpkg-cmake-config:,
+        # which failed this under Windows PowerShell.
+        $specs = [string[]]@(dependspecs $out 'arm64-android' 'x64-linux')
+        [array]::sort($specs, [stringcomparer]::ordinal)
+
+        $specs | should -be @(
             'pcre2:arm64-android', 'pcre2:x64-linux', 'qtbase:arm64-android', 'qtbase:x64-linux',
             'vcpkg-cmake-config:x64-linux', 'vcpkg-cmake:x64-linux', 'zlib:arm64-android', 'zlib:x64-linux'
         )
@@ -3173,7 +3215,8 @@ describe 'get-remoteorphans' {
 
 # Runs the command line a task would run, under the Windows PowerShell the
 # tasks use, with each test script in place of the real one.
-describe 'get-taskaction' {
+# Scheduled tasks are Windows': off it new-scheduledtaskaction does not exist.
+describe 'get-taskaction' -skip:(-not $iswindows) {
     beforeall {
         $script:ta_dir = join-path ([system.io.path]::gettemppath()) "vbam-taskaction-tests-$PID"
         ni -itemtype directory "$script:ta_dir/logs" -force | out-null
