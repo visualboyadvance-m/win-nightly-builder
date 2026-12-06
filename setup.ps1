@@ -46,9 +46,10 @@ if (-not (test-path variable:global:iswindows)) {
 # installing from Windows PowerShell is the one way both editions see the same
 # modules.
 #
-# Anywhere else only the module install is elevated, through sudo: the jobs
-# are the user's own -- systemd user units, the user's crontab -- and setting
-# them up as root would set them up for root.
+# Anywhere else only what writes to the machine is elevated, through sudo:
+# the module install, and on macOS the launchd daemons. The Linux jobs are the
+# user's own systemd units, and setting them up as root would set them up for
+# root; the macOS daemons run as the user too, by their UserName.
 
 if ($iswindows) {
     $admin = ([security.principal.windowsprincipal][security.principal.windowsidentity]::getcurrent()).isinrole(
@@ -275,6 +276,48 @@ vmIdleTimeout=-1
     }
 }
 
+# Install one of the launchd/ templates as a system daemon, filled in for
+# $user and this checkout, and (re)load it. A daemon, under /Library, so the
+# job runs with nobody logged in; the template's UserName runs it as $user. Its
+# file has to be root's and not writable by anyone else, or launchd refuses it.
+# Unchanged and loaded already, it is left alone.
+function install-launchddaemon([string]$label, [string]$user) {
+    $template = join-path $PSScriptRoot "launchd/$label.plist"
+    $target   = "/Library/LaunchDaemons/$label.plist"
+
+    $xml = { param($v) [security.securityelement]::escape($v) }
+
+    $plist = (get-content -raw $template).
+        replace('@USER@', (& $xml $user)).
+        replace('@HOME@', (& $xml $env:HOME)).
+        replace('@REPO@', (& $xml $PSScriptRoot))
+
+    $loaded = $false
+    & sudo launchctl print "system/$label" *> $null
+    if ($lastexitcode -eq 0) { $loaded = $true }
+
+    if ($loaded -and (test-path $target) -and (get-content -raw $target) -ceq $plist) {
+        "launchd: $label is installed and loaded already."
+        return
+    }
+
+    $tmp = [io.path]::gettempfilename()
+    [io.file]::writealltext($tmp, $plist)
+
+    try {
+        & sudo install -m 644 -o root -g wheel $tmp $target
+        if ($lastexitcode -ne 0) { throw "Could not install $target." }
+    }
+    finally { remove-item $tmp -force -ea ignore }
+
+    if ($loaded) { & sudo launchctl bootout "system/$label" *> $null }
+
+    & sudo launchctl bootstrap system $target
+    if ($lastexitcode -ne 0) { throw "Could not load $target." }
+
+    "launchd: $label installed and loaded."
+}
+
 # ── jobs ─────────────────────────────────────────────────────────────
 #
 # Everything but the nightly and the daily; see the top of this file.
@@ -283,8 +326,8 @@ vmIdleTimeout=-1
 # winget and Visual Studio exist only there, and the weekly reboot is there
 # because Windows Update's restarts are turned off above. Elsewhere the only
 # job is the hourly pull of the checkouts: a systemd user timer on Linux, from
-# the units in systemd/, and a crontab line on macOS running the .sh wrapper,
-# which sets up the environment cron does not.
+# the units in systemd/, and a launchd daemon on macOS, from the templates in
+# launchd/.
 
 if ($iswindows) {
     foreach ($script in 'register-update-repos-task.ps1', 'register-msys2-update-task.ps1',
@@ -320,19 +363,29 @@ elseif ($islinux) {
     }
 }
 elseif ($ismacos) {
-    $job = "0 * * * * $(join-path $PSScriptRoot 'update-repos.sh')"
+    $user = "$(id -un)"
 
+    ni -it dir (join-path $env:HOME 'logs') -force -ea ignore | out-null
+
+    install-launchddaemon -label org.visualboyadvance-m.update-repos -user $user
+
+    # These jobs ran from cron, through the .sh wrappers, before launchd. Take
+    # those lines out, or each job runs twice. A machine whose crontab ran the
+    # daily keeps running it, as a daemon now: setup does not decide which
+    # machines run the daily, but it does not take one away either.
     $crontab = @(crontab -l 2>$null | ?{ $_ -ne $null })
+    $kept    = @($crontab | ?{ $_ -notmatch '/win-nightly-builder/(update-repos|vcpkg-daily)\.sh\b' })
 
-    if ($crontab -contains $job) {
-        "crontab: already runs update-repos.sh hourly."
+    if ($crontab -match '/win-nightly-builder/vcpkg-daily\.sh\b') {
+        install-launchddaemon -label org.visualboyadvance-m.vcpkg-daily -user $user
     }
-    else {
-        @($crontab) + @($job) | crontab -
 
-        if ($lastexitcode -ne 0) { throw 'Could not add update-repos.sh to the crontab.' }
+    if ($kept.count -ne $crontab.count) {
+        if ($kept) { $kept | crontab - } else { crontab -r }
 
-        "crontab: update-repos.sh added, to run hourly."
+        if ($lastexitcode -ne 0) { throw 'Could not take the old jobs out of the crontab.' }
+
+        "crontab: removed $($crontab.count - $kept.count) line(s) for jobs launchd runs now."
     }
 }
 

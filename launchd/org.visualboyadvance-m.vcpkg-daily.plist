@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily at 09:00: the vcpkg daily (vcpkg-daily.ps1).
+
+  A template: setup.ps1 (or the sed line in README.md) fills in @USER@,
+  @HOME@ and @REPO@ and installs the result in /Library/LaunchDaemons. A
+  daemon rather than a LaunchAgent, so that it runs with nobody logged in, as
+  the Windows tasks and the Linux units do; UserName runs it as the builder's
+  user, not root.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.visualboyadvance-m.vcpkg-daily</string>
+
+    <key>UserName</key>
+    <string>@USER@</string>
+
+    <key>WorkingDirectory</key>
+    <string>@HOME@</string>
+
+    <!-- launchd gives a job almost no environment. These are what the
+         scripts need: pwsh and the build tools on PATH, from Nix, Homebrew
+         or MacPorts, whichever the machine has. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>@HOME@</string>
+        <key>USER</key>
+        <string>@USER@</string>
+        <key>LC_ALL</key>
+        <string>C</string>
+        <key>TZ</key>
+        <string>UTC</string>
+        <key>PATH</key>
+        <string>@HOME@/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- Through sh so that pwsh is found on the PATH above. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>exec pwsh -nologo -noprofile "@REPO@/vcpkg-daily.ps1"</string>
+    </array>
+
+    <!-- Appended to, like the Windows tasks' logs. launchd does not create
+         the directory; setup.ps1 does. -->
+    <key>StandardOutPath</key>
+    <string>@HOME@/logs/vcpkg-daily.log</string>
+    <key>StandardErrorPath</key>
+    <string>@HOME@/logs/vcpkg-daily.log</string>
+
+    <!-- Local time. A run missed while the machine slept starts on wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>9</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+</dict>
+</plist>

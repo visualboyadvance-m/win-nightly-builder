@@ -5,8 +5,8 @@ nightly builds and the vcpkg binary packages they and its developers build
 against, and publish both to <https://nightly.visualboyadvance-m.org/>.
 
 Despite the name it runs on Windows, Linux and macOS. On Windows the jobs are
-scheduled tasks; on Linux they are systemd user units; on macOS, crontab
-entries.
+scheduled tasks; on Linux they are systemd user units; on macOS, launchd
+daemons.
 
 Everything is PowerShell: Windows PowerShell 5.1 for the scheduled tasks on
 Windows, PowerShell 7 (`pwsh`) everywhere else. The shared code is the module
@@ -50,6 +50,10 @@ Under the root:
   afterwards picks up the page file.
 - **Registers the maintenance jobs:** everything in the [table below](#the-jobs)
   except the nightly and the daily.
+- **Moves old cron jobs to launchd** (macOS only). It removes the crontab
+  lines for `update-repos.sh` and `vcpkg-daily.sh`. If the crontab ran the
+  daily, it installs the daily's launchd daemon in place of that line, so the
+  machine keeps running the daily.
 
 The nightly and the daily are left out on purpose. Which of them a machine
 runs, and for which triplets, is decided per machine, and two of them on one
@@ -340,16 +344,72 @@ systemctl --user enable --now vbam-vcpkg-daily.timer
 The Android units set `ANDROID_HOME`, `ANDROID_NDK_HOME` and `JAVA_HOME`
 themselves. Keep the NDK version there in step with the installed one.
 
-### macOS: crontab
+### macOS: launchd daemons
 
-cron starts jobs with an almost empty environment, so `update-repos.sh` and
-`vcpkg-daily.sh` set `PATH`, `LC_ALL` and `TZ` and then run the PowerShell
-script, appending to `~/logs`. `setup.ps1` adds the hourly `update-repos.sh`
-line. Add the daily yourself, for example:
+The job definitions are in `launchd/`. Each file is a template: `@USER@`,
+`@HOME@` and `@REPO@` (this checkout) are filled in when it is installed.
 
+The jobs are installed in `/Library/LaunchDaemons` rather than as
+LaunchAgents, so they run with nobody logged in, like the Windows tasks and
+the Linux units. Each one's `UserName` key runs it as the builder's user, not
+as root.
+
+Each daemon sets the environment the scripts need, because launchd starts a
+job with almost none:
+
+- `PATH`, covering Nix, Homebrew and MacPorts;
+- `LC_ALL=C` and `TZ=UTC`;
+- for the Android jobs, `ANDROID_HOME` and `ANDROID_NDK_HOME` under
+  `~/Library/Android/sdk`, and `JAVA_HOME` from `/usr/libexec/java_home`.
+  Keep the NDK version in the plist in step with the installed one.
+
+Output is appended to `~/logs/`. `setup.ps1` installs and loads
+`org.visualboyadvance-m.update-repos`.
+
+| Daemon | Runs | When | Log |
+|--------|------|------|-----|
+| `org.visualboyadvance-m.update-repos` | `update-repos.ps1` | hourly | `update-repos.log` |
+| `org.visualboyadvance-m.vcpkg-daily` | `vcpkg-daily.ps1` | 09:00 | `vcpkg-daily.log` |
+| `org.visualboyadvance-m.vcpkg-daily-android` | `vcpkg-daily.ps1 --android` | 13:00 | `vcpkg-daily-android.log` |
+| `org.visualboyadvance-m.nightly-android` | `build-nightly.ps1 --android` | 23:00 | `build-nightly-android.log` |
+
+The times are the Mac's local time. A run missed while the Mac was asleep
+starts when it wakes.
+
+To install one by hand, fill in the template, install it owned by root, and
+load it:
+
+```sh
+label=org.visualboyadvance-m.vcpkg-daily
+repo=$HOME/source/repos/win-nightly-builder
+mkdir -p ~/logs
+sed -e "s|@USER@|$(id -un)|g" -e "s|@HOME@|$HOME|g" -e "s|@REPO@|$repo|g" \
+    "$repo/launchd/$label.plist" > /tmp/$label.plist
+sudo install -m 644 -o root -g wheel /tmp/$label.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/$label.plist
 ```
-0 9 * * * $HOME/source/repos/win-nightly-builder/vcpkg-daily.sh
+
+launchd refuses a daemon whose file isn't owned by root or is writable by
+anyone else, which is why the file goes through `install`.
+
+After editing an installed plist, unload it and load it again:
+
+```sh
+sudo launchctl bootout system/$label
+sudo launchctl bootstrap system /Library/LaunchDaemons/$label.plist
 ```
+
+These commands check on a daemon, run it now, and remove it:
+
+```sh
+sudo launchctl print system/$label       # its state, last exit status and schedule
+sudo launchctl kickstart system/$label   # run it now
+sudo launchctl bootout system/$label && sudo rm /Library/LaunchDaemons/$label.plist
+```
+
+`update-repos.sh` and `vcpkg-daily.sh` are the old cron wrappers. Nothing runs
+them once `setup.ps1` has moved a machine to launchd; they're kept so a Mac
+still on cron keeps working until then.
 
 ## Registering the nightly and the daily
 
@@ -359,5 +419,6 @@ nightly tasks start at 23:00 and pull the same checkout. Register only one of
 them per machine: if two are registered, whichever pulls first leaves the
 other nothing to build.
 
-On Linux, enable the daily and nightly timers as shown above. On macOS, add
-the crontab lines.
+On Linux, enable the daily and nightly timers as shown above. On macOS,
+install the daemons for the daily and nightly jobs this machine runs, as shown
+above.
