@@ -674,11 +674,17 @@ set-alias -force vcpkg (join-path $env:VCPKG_ROOT $(if ($iswindows) { 'vcpkg.exe
 # builder's own under the tree that is already excluded keeps the build's
 # files out and everything else in.
 #
+# On Linux and macOS the reason is space rather than Defender: /tmp is a tmpfs
+# in RAM on posixsh.org, with systemd's per-user quota of 80% of it, and the
+# daily's staging alone reaches 6.5 GB. The Android daily of 2026-12-09 failed
+# to pack x86-android on "Disk quota exceeded" there, and starved the host's
+# VMs of memory. Only TEMP and TMP move: TMPDIR, and so GetTempPath() and the
+# run locks under it, stay where every other run, manual or scheduled, looks
+# for them.
+#
 # Called at the top of a build script rather than when the module loads, so
 # that an interactive session importing the module keeps its own TEMP.
 function set-buildtemp {
-    if (-not $iswindows) { return }
-
     $dir = join-path $script:REPOS_ROOT '.tmp'
 
     if (-not (test-path $dir)) { ni -it dir $dir -force | out-null }
