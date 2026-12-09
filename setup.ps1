@@ -234,13 +234,27 @@ if ($iswindows) {
 
     # Windows restarts for updates whenever one is ready, which took down the
     # vcpkg daily on 2026-11-23. With autologon someone is always logged on, so
-    # this stops those restarts entirely; register-weekly-reboot.ps1 registers
-    # the task that does them instead, when nothing is building.
-    'Windows Update: no automatic restarts while logged on'
+    # NoAutoRebootWithLoggedOnUsers stops those restarts entirely;
+    # register-weekly-reboot.ps1 registers the task that does them instead,
+    # when nothing is building.
+    #
+    # But only with Automatic Updates set to scheduled installs, AUOptions 4:
+    # the policy is defined for that mode alone, and on its own it is ignored.
+    # It was, on 2026-12-08: KB5135566 installed at 20:09 and Windows restarted
+    # for it at 20:59 with the autologon user logged on. So set the mode too --
+    # install every day at 03:00, never restart for it at that time. Installing
+    # takes nothing down; only the restart did, and that waits for the weekly
+    # task.
+    'Windows Update: install daily, no automatic restarts while logged on'
 
     $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
     ni $k -force -ea ignore > $null
-    sp $k NoAutoRebootWithLoggedOnUsers 1 -type dword
+    sp $k NoAutoUpdate                    0 -type dword
+    sp $k AUOptions                       4 -type dword
+    sp $k ScheduledInstallDay             0 -type dword
+    sp $k ScheduledInstallTime            3 -type dword
+    sp $k AlwaysAutoRebootAtScheduledTime 0 -type dword
+    sp $k NoAutoRebootWithLoggedOnUsers   1 -type dword
 
     # Defender scans every file opened or written, and a build opens and writes
     # a great many: the vcpkg trees, the nightly checkout, and the mingw

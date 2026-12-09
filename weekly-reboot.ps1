@@ -3,7 +3,9 @@
 # NoAutoRebootWithLoggedOnUsers keeps Windows from restarting on its own while
 # the autologon user is logged on, which is always. Before it was set, Windows
 # restarted whenever an update was ready and took whatever was running with it:
-# on 2026-11-23 that was the vcpkg daily, ten hours in. Updates still install,
+# on 2026-11-23 that was the vcpkg daily, ten hours in. It takes effect only
+# with scheduled installs, AUOptions 4, which setup.ps1 sets beside it: alone it
+# was ignored, and Windows restarted on 2026-12-08. Updates still install,
 # but what they replace is not in use until a restart, so this does the restart
 # instead -- once a week, and only when nothing is building.
 #
