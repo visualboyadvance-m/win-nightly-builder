@@ -1,0 +1,12 @@
+[Unit]
+Description=VBAM transifex pull
+# Only where there is a checkout of vbam-tx-updater, which pushes the
+# translations, so only on the one builder that does that.
+ConditionPathExists=%h/source/repos/vbam-tx-updater/tx-pull
+
+[Service]
+Type=oneshot
+# tx lives in ~/.local/bin. tx-pull sets its own locale and TZ, and logs to
+# ~/logs/tx-updater.log itself, mailing when a run fails.
+Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=%h/source/repos/vbam-tx-updater/tx-pull

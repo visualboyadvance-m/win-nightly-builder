@@ -336,10 +336,12 @@ function install-launchddaemon([string]$label, [string]$user) {
 #
 # On Windows, scheduled tasks, each registered by its own script. MSYS2, scoop,
 # winget and Visual Studio exist only there, and the weekly reboot is there
-# because Windows Update's restarts are turned off above. Elsewhere the only
-# job is the hourly pull of the checkouts: a systemd user timer on Linux, from
-# the units in systemd/, and a launchd daemon on macOS, from the templates in
-# launchd/.
+# because Windows Update's restarts are turned off above. Elsewhere the
+# builder's own job is the hourly pull of the checkouts: a systemd user timer
+# on Linux, from the units in systemd/, and a launchd daemon on macOS, from the
+# templates in launchd/. On Linux setup also keeps the journal on disk and
+# installs system timers, from systemd/system/, that trim it and, where / is
+# btrfs, balance and defragment it.
 
 if ($iswindows) {
     foreach ($script in 'register-update-repos-task.ps1', 'register-msys2-update-task.ps1',
@@ -353,25 +355,142 @@ elseif ($islinux) {
 
     ni -it dir $unit_dir -force -ea ignore | out-null
 
-    foreach ($unit in 'vbam-update-repos.service', 'vbam-update-repos.timer') {
-        copy-item (join-path $PSScriptRoot "systemd/$unit") $unit_dir -force
-    }
-
-    systemctl --user daemon-reload
-    systemctl --user enable --now vbam-update-repos.timer
-
-    if ($lastexitcode -ne 0) { throw 'Could not enable vbam-update-repos.timer.' }
-
-    "Timer 'vbam-update-repos.timer' enabled to run hourly."
-
     # A user's units stop when the user's last session ends, unless the user
     # lingers; a builder nobody is logged in to has to.
     if ("$(loginctl show-user $env:USER -p Linger --value 2>$null)" -ne 'yes') {
         loginctl enable-linger $env:USER
 
         if ($lastexitcode -ne 0) {
-            write-warning "could not enable lingering for $env:USER; the timer runs only while $env:USER is logged in"
+            write-warning "could not enable lingering for $env:USER; the timers run only while $env:USER is logged in"
         }
+    }
+
+    # Install a timer from systemd/ and its service as the user's own units,
+    # and enable it.
+    function install-usertimer([string]$name) {
+        foreach ($unit in "$name.service", "$name.timer") {
+            copy-item (join-path $PSScriptRoot "systemd/$unit") $script:unit_dir -force
+        }
+
+        systemctl --user daemon-reload
+        systemctl --user enable --now "$name.timer"
+
+        if ($lastexitcode -ne 0) { throw "Could not enable $name.timer." }
+
+        "systemd: user timer $name.timer enabled."
+    }
+
+    install-usertimer vbam-update-repos
+
+    # The machine's own upkeep, as system units from systemd/system/: they run
+    # as root, so they go in /etc/systemd/system, through sudo. A unit that is
+    # there already and unchanged is left alone.
+    function install-systemtimer([string]$name) {
+        $changed = $false
+
+        foreach ($unit in "$name.service", "$name.timer") {
+            $source = join-path $PSScriptRoot "systemd/system/$unit"
+            $target = "/etc/systemd/system/$unit"
+
+            if ((test-path $target) -and (get-content -raw $target) -ceq (get-content -raw $source)) { continue }
+
+            & sudo install -m 644 -o root -g root $source $target
+            if ($lastexitcode -ne 0) { throw "Could not install $target." }
+
+            $changed = $true
+        }
+
+        if ($changed) { & sudo systemctl daemon-reload }
+
+        & sudo systemctl enable --now "$name.timer"
+        if ($lastexitcode -ne 0) { throw "Could not enable $name.timer." }
+
+        "systemd: system timer $name.timer enabled."
+    }
+
+    # The journal on disk, under /var/log/journal, rather than in /run, where
+    # it is lost at every boot: Storage=auto, the default, keeps it in /run
+    # unless /var/log/journal already exists. vbam-journal-vacuum keeps it to
+    # 500 MB.
+    $journald_conf = '/etc/systemd/journald.conf.d/90-vbam-builder.conf'
+    $journald_text = "[Journal]`nStorage=persistent`n"
+
+    if (-not (test-path $journald_conf) -or (get-content -raw $journald_conf) -cne $journald_text) {
+        $tmp = [io.path]::gettempfilename()
+        [io.file]::writealltext($tmp, $journald_text)
+
+        try {
+            & sudo install -d -m 755 /etc/systemd/journald.conf.d
+            & sudo install -m 644 -o root -g root $tmp $journald_conf
+            if ($lastexitcode -ne 0) { throw "Could not install $journald_conf." }
+        }
+        finally { remove-item $tmp -force -ea ignore }
+
+        & sudo systemctl restart systemd-journald
+        if ($lastexitcode -ne 0) { throw 'Could not restart systemd-journald.' }
+
+        # Moves what is in /run so far to /var/log/journal.
+        & sudo journalctl --flush
+
+        'journald: the journal is kept on disk.'
+    }
+    else {
+        'journald: the journal is kept on disk already.'
+    }
+
+    install-systemtimer vbam-journal-vacuum
+
+    $btrfs_root = (get-command btrfs -ea ignore) -and "$(findmnt -no FSTYPE / 2>$null)".trim() -eq 'btrfs'
+
+    if ($btrfs_root) {
+        install-systemtimer vbam-btrfs-balance
+        install-systemtimer vbam-btrfs-defrag
+    }
+
+    # These jobs ran from cron before systemd. Take those lines out, or each
+    # job runs twice. As on macOS, a machine whose crontab ran the daily, the
+    # Android daily, the Android nightly or the transifex pull keeps running it,
+    # from a timer now: setup does not decide which machines run those, but it
+    # does not take one away either. The replacement is installed first, so
+    # the job is never left without one. Commented-out lines are left alone.
+    $from_cron = [ordered]@{
+        '/win-nightly-builder/update-repos\.(ps1|sh)\b'                 = $null
+        '/win-nightly-builder/vcpkg-daily\.(ps1|sh)\b(?!.*--android)'   = 'vbam-vcpkg-daily'
+        '/win-nightly-builder/vcpkg-daily\.(ps1|sh)\b.*--android'       = 'vbam-vcpkg-daily-android'
+        '/win-nightly-builder/build-nightly\.(ps1|sh)\b.*--android'     = 'vbam-nightly-android'
+        '/vbam-tx-updater/tx-pull\b'                                    = 'vbam-tx-pull'
+        '\bjournalctl\b.*--vacuum-size'                                 = $null
+    }
+
+    if ($btrfs_root) {
+        $from_cron['\bbtrfs\s+filesystem\s+(balance|defrag)\b'] = $null
+    }
+
+    $crontab = @(crontab -l 2>$null | ?{ $_ -ne $null })
+
+    $replaced = @($crontab | ?{
+        $line = $_
+        $line -notmatch '^\s*#' -and @($from_cron.keys | ?{ $line -match $_ })
+    })
+
+    if ($replaced) {
+        foreach ($pattern in $from_cron.keys) {
+            $timer = $from_cron[$pattern]
+
+            if ($timer -and ($replaced -match $pattern)) { install-usertimer $timer }
+        }
+
+        $backup = join-path $env:HOME "logs/crontab.bak-$(get-date -format yyyyMMdd-HHmmss)"
+        ni -it dir (split-path $backup) -force -ea ignore | out-null
+        $crontab | set-content $backup
+
+        $kept = @($crontab | ?{ $_ -notin $replaced })
+
+        if ($kept) { $kept | crontab - } else { crontab -r }
+
+        if ($lastexitcode -ne 0) { throw 'Could not take the old jobs out of the crontab.' }
+
+        "crontab: removed $($replaced.count) line(s) for jobs systemd runs now; the old crontab is in $backup."
     }
 }
 elseif ($ismacos) {

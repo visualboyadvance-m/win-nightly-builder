@@ -1,0 +1,8 @@
+[Unit]
+Description=Balance the root btrfs filesystem's nearly empty chunks
+# Frees chunks that are at most 5% used, so that btrfs does not run out of
+# unallocated space for metadata while data chunks sit nearly empty.
+
+[Service]
+Type=oneshot
+ExecStart=btrfs filesystem balance start -dusage=5 -musage=5 /

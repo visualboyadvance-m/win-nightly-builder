@@ -1,0 +1,8 @@
+[Unit]
+Description=Trim the systemd journal to 500 MB
+
+[Service]
+Type=oneshot
+# The journal is kept on disk (setup.ps1 sets Storage=persistent), where it
+# would otherwise grow to journald's default cap of 10% of the filesystem.
+ExecStart=journalctl --vacuum-size=500M

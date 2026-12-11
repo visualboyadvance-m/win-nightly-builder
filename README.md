@@ -55,6 +55,8 @@ Under the root:
   the LaunchAgents in `~/Library/LaunchAgents` that ran those or the
   `mac-nightly-builder` builder. If one of them ran the daily or the nightly,
   it installs that job's daemon in its place, so the machine keeps running it.
+- **Keeps the machine itself in order, and moves old cron jobs to systemd
+  timers** (Linux only). See [Linux: systemd units](#linux-systemd-units).
 
 The nightly and the daily are left out on purpose. Which of them a machine
 runs, and for which triplets, is decided per machine, and two of them on one
@@ -210,9 +212,10 @@ each change; it works the same way by hand:
 
 ### update-repos.ps1
 
-This pulls every checkout under `source/repos` that is on a clean `master`.
-It skips any checkout a build is using rather than waiting for it, and runs
-hourly.
+This pulls the builder's checkouts under `source/repos` that are on a clean
+`master`. It skips any checkout a build is using rather than waiting for it,
+and runs hourly. `mac-nightly-builder`, `orgsite` (the website) and
+`vbam-tx-updater` are pulled only where they are checked out.
 
 ### weekly-reboot.ps1 (Windows)
 
@@ -320,9 +323,9 @@ start while MSYS2 is upgrading. The daily is meant to finish before the
 nightly at 23:00. When it doesn't, the nightly waits on the vcpkg trees'
 locks.
 
-### Linux: systemd user units
+### Linux: systemd units
 
-The unit files are in `systemd/`. Install them into
+The builder's jobs are systemd user units, in `systemd/`. Install them into
 `~/.config/systemd/user/` and enable the timers. `setup.ps1` does this for
 `vbam-update-repos` and turns on lingering, so the units run without anyone
 logged in.
@@ -333,6 +336,12 @@ logged in.
 | `vbam-vcpkg-daily.timer` | `vcpkg-daily.ps1` | 09:00 | `vcpkg-daily.log` |
 | `vbam-vcpkg-daily-android.timer` | `vcpkg-daily.ps1 --android` | 13:00 | `vcpkg-daily-android.log` |
 | `vbam-nightly-android.timer` | `build-nightly.ps1 --android` | 23:00 | `build-nightly-android.log` |
+| `vbam-tx-pull.timer` | `vbam-tx-updater/tx-pull` | hourly | `tx-updater.log` |
+
+The three builds run at `Nice=19` and best-effort I/O priority 7, as
+`nice -n 19 ionice -c 2 -n 7` ran them from cron. `vbam-tx-pull` runs only
+where there is a checkout of `vbam-tx-updater`, which pushes the translations
+from Transifex.
 
 Enable a timer by hand like this:
 
@@ -343,7 +352,35 @@ systemctl --user enable --now vbam-vcpkg-daily.timer
 ```
 
 The Android units set `ANDROID_HOME`, `ANDROID_NDK_HOME` and `JAVA_HOME`
-themselves. Keep the NDK version there in step with the installed one.
+themselves. A builder whose NDK or JDK is not the one they name puts its own
+in `~/.config/vbam-builder/android.env`, which both units read and which
+overrides them:
+
+```sh
+ANDROID_NDK_HOME=/home/me/Android/Sdk/ndk/29.0.14206865
+ANDROID_NDK_ROOT=/home/me/Android/Sdk/ndk/29.0.14206865
+JAVA_HOME=/usr/lib64/jvm/java-21-openjdk
+```
+
+`setup.ps1` also looks after the machine itself, with system units from
+`systemd/system/` that it installs in `/etc/systemd/system` through `sudo`.
+Their output goes to the journal.
+
+| Timer | Runs | When |
+|-------|------|------|
+| `vbam-journal-vacuum.timer` | `journalctl --vacuum-size=500M` | daily |
+| `vbam-btrfs-balance.timer` | `btrfs filesystem balance start -dusage=5 -musage=5 /` | daily, where `/` is btrfs |
+| `vbam-btrfs-defrag.timer` | `btrfs filesystem defrag /` | daily, where `/` is btrfs |
+
+It keeps the journal on disk, with `Storage=persistent` in
+`/etc/systemd/journald.conf.d/90-vbam-builder.conf`.
+
+It moves old cron jobs to the timers above. It removes the crontab lines that
+ran `update-repos`, the vcpkg daily, the Android daily, the Android nightly,
+`tx-pull`, the journal vacuum and the btrfs jobs, and keeps a copy of the old
+crontab in `~/logs/crontab.bak-<time>`. If the crontab ran the daily, the
+Android jobs or `tx-pull`, it installs that job's timer first, so the machine
+keeps running it.
 
 ### macOS: launchd daemons
 

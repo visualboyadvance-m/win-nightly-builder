@@ -7,6 +7,11 @@ Type=oneshot
 # build tools live in, which the user manager's default PATH leaves out.
 Environment=LC_ALL=C TZ=UTC
 Environment=PATH=%h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# What cron ran these under (nice -n 19 ionice -c 2 -n 7): the builds take
+# every core for hours, and the machine has other work to do while they run.
+Nice=19
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 # Appends to a log under ~/logs like the scheduled task and the .sh wrapper.
 # The shell creates ~/logs first: systemd would fail to open a StandardOutput=
 # file in a directory that does not exist yet.

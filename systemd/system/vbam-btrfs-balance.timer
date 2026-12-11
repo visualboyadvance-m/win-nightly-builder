@@ -1,0 +1,9 @@
+[Unit]
+Description=Balance the root btrfs filesystem daily
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

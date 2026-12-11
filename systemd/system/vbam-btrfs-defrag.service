@@ -1,0 +1,8 @@
+[Unit]
+Description=Defragment the root btrfs filesystem's top directory
+
+[Service]
+Type=oneshot
+# Not recursive (no -r), as it was in cron: the root subvolume's own
+# directory, not every file under it.
+ExecStart=btrfs filesystem defrag /

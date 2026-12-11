@@ -20,12 +20,20 @@ $erroractionpreference = 'stop'
 # the pull happens on the next hour instead, which is what this schedule is
 # for.
 #
-# mac-nightly-builder, the macOS nightly's own script, is pulled where there is
-# a checkout of it, which is only on the Macs that run that nightly.
+# Some checkouts are pulled only where they exist, which is only on the
+# builders that use them:
+#
+# - mac-nightly-builder, the macOS nightly's own script, on the Macs that run
+#   that nightly;
+# - orgsite, the project's website (visualboyadvance-m.github.io);
+# - vbam-tx-updater, the transifex job's script, on the builder that runs
+#   vbam-tx-pull.timer.
 $repos = @('visualboyadvance-m', 'vcpkg', 'vcpkg-binpkg-prototype', 'vcpkg-overlay',
            'win-nightly-builder', 'windows-dev-guide')
 
-if (test-path "$(get-reposroot)/mac-nightly-builder") { $repos += 'mac-nightly-builder' }
+foreach ($optional in 'mac-nightly-builder', 'orgsite', 'vbam-tx-updater') {
+    if (test-path "$(get-reposroot)/$optional") { $repos += $optional }
+}
 
 $repos | %{
     $path = "$(get-reposroot)/$_"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the VBAM transifex pull hourly
+
+[Timer]
+# On the hour, like vbam-update-repos, which pulls vbam-tx-updater. A pull
+# during a run does not disturb it: git writes a changed file anew rather than
+# over the one the shell has open.
+OnCalendar=hourly
+
+[Install]
+WantedBy=timers.target
