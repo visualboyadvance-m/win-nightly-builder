@@ -1,25 +1,27 @@
-# Restart the builder for Windows Update, at a time we choose.
+# Install Windows updates and restart the builder for them, at a time we choose.
 #
-# NoAutoRebootWithLoggedOnUsers keeps Windows from restarting on its own while
-# the autologon user is logged on, which is always. Before it was set, Windows
-# restarted whenever an update was ready and took whatever was running with it:
-# on 2026-11-23 that was the vcpkg daily, ten hours in. It takes effect only
-# with scheduled installs, AUOptions 4, which setup.ps1 sets beside it: alone it
-# was ignored, and Windows restarted on 2026-12-08. Updates still install,
-# but what they replace is not in use until a restart, so this does the restart
-# instead -- once a week, and only when nothing is building.
+# Windows itself only downloads updates here: setup.ps1 sets Automatic Updates
+# to AUOptions 3, download and notify. Left to install them, it restarts for
+# them whenever it likes and takes whatever is running with it -- the vcpkg
+# daily, ten hours in, on 2026-11-23. NoAutoRebootWithLoggedOnUsers was meant
+# to stop that and did not: alone, Windows restarted on 2026-12-08; with the
+# scheduled installs (AUOptions 4) it is documented to need, Windows installed
+# KB5143579 at the 03:00 install time on 2026-12-11 and restarted at 03:18,
+# the autologon user logged on throughout. A restart is only ever the
+# consequence of an install, so this does both -- once a week, and only when
+# nothing is building.
 #
-# Restarts only when Windows says one is pending. A restart with nothing to
-# apply buys nothing and costs the WSL/tmux sessions.
+# Does nothing when there is nothing to install and no restart pending. A
+# restart with nothing to apply buys nothing and costs the WSL/tmux sessions.
 #
 # The daily can run past this task's start, so wait for the builds to finish,
 # up to the deadline. Past it the noon tasks and the 13:00 daily are due, and
-# the restart waits a week rather than take one of them down.
+# the updates wait a week rather than take one of them down.
 
 param(
     [timespan]$poll = '00:10:00',
     [datetime]$deadline = (get-date).date.addhours(12).addminutes(30),
-    # Report what would happen, restart nothing.
+    # Report what would happen, install and restart nothing.
     [switch]$whatif
 )
 
@@ -46,18 +48,28 @@ function get-busy {
         % { "process: $($_.name) ($($_.id))" }
 }
 
+# The updates Windows has found and not installed: software only, so no
+# driver arrives unasked, and none a person has hidden.
+function get-pendingupdates($session) {
+    $searcher = $session.createupdatesearcher()
+    @($searcher.search("IsInstalled=0 and IsHidden=0 and Type='Software'").updates)
+}
+
+$session = new-object -comobject Microsoft.Update.Session
+$updates = @(get-pendingupdates $session)
 $pending = @(test-rebootpending)
 
-if (-not $pending) {
-    'No restart pending, nothing to do.'
+if (-not $updates -and -not $pending) {
+    'No updates to install and no restart pending, nothing to do.'
     return
 }
 
-"Restart pending: $($pending -join ', ')"
+$updates | % { "To install: $($_.title)" }
+if ($pending) { "Restart pending: $($pending -join ', ')" }
 
 while ($busy = @(get-busy)) {
     if ((get-date) -ge $deadline) {
-        "Still busy at the $($deadline.tostring('HH:mm')) deadline, not restarting this week:"
+        "Still busy at the $($deadline.tostring('HH:mm')) deadline, leaving it for next week:"
         $busy | % { "  $_" }
         return
     }
@@ -71,10 +83,43 @@ while ($busy = @(get-busy)) {
 }
 
 if ($whatif) {
-    'Idle, would restart now.'
+    'Idle, would install the updates and restart now.'
     return
 }
 
-'Idle, restarting.'
+if ($updates) {
+    $collection = new-object -comobject Microsoft.Update.UpdateColl
+
+    foreach ($update in $updates) {
+        if (-not $update.eulaaccepted) { $update.accepteula() }
+        $collection.add($update) > $null
+    }
+
+    'Downloading.'
+    $downloader = $session.createupdatedownloader()
+    $downloader.updates = $collection
+    $downloader.download() > $null
+
+    'Installing.'
+    $installer = $session.createupdateinstaller()
+    $installer.updates = $collection
+    $result = $installer.install()
+
+    # OperationResultCode: 2 succeeded, 3 with errors, 4 failed, 5 aborted.
+    for ($i = 0; $i -lt $collection.count; $i++) {
+        "  $($collection.item($i).title): $($result.getupdateresult($i).resultcode)"
+    }
+
+    if ($result.rebootrequired) { $pending += 'the installer' }
+}
+
+$pending += @(test-rebootpending)
+
+if (-not $pending) {
+    'Installed, no restart needed.'
+    return
+}
+
+'Restarting.'
 
 restart-computer -force

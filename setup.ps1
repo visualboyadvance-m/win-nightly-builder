@@ -232,29 +232,27 @@ if ($iswindows) {
 
     wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true /ms:52428800
 
-    # Windows restarts for updates whenever one is ready, which took down the
-    # vcpkg daily on 2026-11-23. With autologon someone is always logged on, so
-    # NoAutoRebootWithLoggedOnUsers stops those restarts entirely;
-    # register-weekly-reboot.ps1 registers the task that does them instead,
-    # when nothing is building.
-    #
-    # But only with Automatic Updates set to scheduled installs, AUOptions 4:
-    # the policy is defined for that mode alone, and on its own it is ignored.
-    # It was, on 2026-12-08: KB5135566 installed at 20:09 and Windows restarted
-    # for it at 20:59 with the autologon user logged on. So set the mode too --
-    # install every day at 03:00, never restart for it at that time. Installing
-    # takes nothing down; only the restart did, and that waits for the weekly
-    # task.
-    'Windows Update: install daily, no automatic restarts while logged on'
+    # Windows restarts for updates whenever it has installed one, which took
+    # down the vcpkg daily on 2026-11-23. NoAutoRebootWithLoggedOnUsers was
+    # meant to stop that and does not on this Windows: alone it was ignored on
+    # 2026-12-08, and with the scheduled installs (AUOptions 4) it is
+    # documented to need, Windows installed KB5143579 at the 03:00 install time
+    # on 2026-12-11 and restarted for it at 03:18 with the autologon user
+    # logged on. So Windows only downloads updates (AUOptions 3), and
+    # weekly-reboot.ps1, which register-weekly-reboot.ps1 registers, installs
+    # them and restarts when nothing is building.
+    'Windows Update: download only; the weekly reboot task installs and restarts'
 
     $k = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU'
     ni $k -force -ea ignore > $null
-    sp $k NoAutoUpdate                    0 -type dword
-    sp $k AUOptions                       4 -type dword
-    sp $k ScheduledInstallDay             0 -type dword
-    sp $k ScheduledInstallTime            3 -type dword
-    sp $k AlwaysAutoRebootAtScheduledTime 0 -type dword
-    sp $k NoAutoRebootWithLoggedOnUsers   1 -type dword
+    sp $k NoAutoUpdate                  0 -type dword
+    sp $k AUOptions                     3 -type dword
+    sp $k NoAutoRebootWithLoggedOnUsers 1 -type dword
+
+    # What the scheduled installs had set.
+    foreach ($name in 'ScheduledInstallDay', 'ScheduledInstallTime', 'AlwaysAutoRebootAtScheduledTime') {
+        remove-itemproperty $k $name -ea ignore
+    }
 
     # Defender scans every file opened or written, and a build opens and writes
     # a great many: the vcpkg trees, the nightly checkout, and the mingw
