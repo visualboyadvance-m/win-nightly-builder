@@ -399,6 +399,38 @@ elseif ($ismacos) {
 
         "crontab: removed $($crontab.count - $kept.count) line(s) for jobs launchd runs now."
     }
+
+    # Some Macs ran the same jobs, and the nightly, as LaunchAgents in the
+    # user's ~/Library/LaunchAgents, under labels of their own. An agent runs
+    # only while its user is logged in. Each one found is replaced by its
+    # daemon, the same way as the crontab lines above: the daily and the
+    # nightly only where an agent ran them. The daemon goes in first, so the
+    # job is never left without one.
+    $agents = @{
+        '/win-nightly-builder/update-repos\.sh\b' = 'org.visualboyadvance-m.update-repos'
+        '/win-nightly-builder/vcpkg-daily\.sh\b'  = 'org.visualboyadvance-m.vcpkg-daily'
+        '/mac-nightly-builder/builder\b'          = 'org.visualboyadvance-m.nightly-mac'
+    }
+
+    $uid = "$(id -u)"
+
+    foreach ($file in @(get-childitem (join-path $env:HOME 'Library/LaunchAgents') -filter *.plist -ea ignore)) {
+        $agent = (plutil -convert json -o - $file.fullname 2>$null) | convertfrom-json -ea ignore
+
+        if (-not $agent -or $agent.Label -like 'org.visualboyadvance-m.*') { continue }
+
+        $command = @($agent.ProgramArguments) + @($agent.Program) -join ' '
+        $daemon  = $agents.keys | ?{ $command -match $_ } | %{ $agents[$_] } | select -first 1
+
+        if (-not $daemon) { continue }
+
+        install-launchddaemon -label $daemon -user $user
+
+        launchctl bootout "gui/$uid/$($agent.Label)" *> $null
+        remove-item $file.fullname -force
+
+        "LaunchAgent: replaced '$($agent.Label)' with $daemon."
+    }
 }
 
 if ($iswindows) { 'DONE! Reboot to apply the page file.' } else { 'DONE!' }

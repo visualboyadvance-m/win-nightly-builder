@@ -19,7 +19,15 @@ $erroractionpreference = 'stop'
 # nightly for hours, and there is nothing to be gained by it: skipping means
 # the pull happens on the next hour instead, which is what this schedule is
 # for.
-echo visualboyadvance-m vcpkg vcpkg-binpkg-prototype vcpkg-overlay win-nightly-builder windows-dev-guide | %{
+#
+# mac-nightly-builder, the macOS nightly's own script, is pulled where there is
+# a checkout of it, which is only on the Macs that run that nightly.
+$repos = @('visualboyadvance-m', 'vcpkg', 'vcpkg-binpkg-prototype', 'vcpkg-overlay',
+           'win-nightly-builder', 'windows-dev-guide')
+
+if (test-path "$(get-reposroot)/mac-nightly-builder") { $repos += 'mac-nightly-builder' }
+
+$repos | %{
     $path = "$(get-reposroot)/$_"
     $held = lock-git $path -timeout_seconds 0 -kind 'inuse'
 

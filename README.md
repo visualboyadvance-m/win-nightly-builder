@@ -50,10 +50,11 @@ Under the root:
   afterwards picks up the page file.
 - **Registers the maintenance jobs:** everything in the [table below](#the-jobs)
   except the nightly and the daily.
-- **Moves old cron jobs to launchd** (macOS only). It removes the crontab
-  lines for `update-repos.sh` and `vcpkg-daily.sh`. If the crontab ran the
-  daily, it installs the daily's launchd daemon in place of that line, so the
-  machine keeps running the daily.
+- **Moves old cron jobs and LaunchAgents to launchd daemons** (macOS only).
+  It removes the crontab lines for `update-repos.sh` and `vcpkg-daily.sh`, and
+  the LaunchAgents in `~/Library/LaunchAgents` that ran those or the
+  `mac-nightly-builder` builder. If one of them ran the daily or the nightly,
+  it installs that job's daemon in its place, so the machine keeps running it.
 
 The nightly and the daily are left out on purpose. Which of them a machine
 runs, and for which triplets, is decided per machine, and two of them on one
@@ -372,6 +373,12 @@ Output is appended to `~/logs/`. `setup.ps1` installs and loads
 | `org.visualboyadvance-m.vcpkg-daily` | `vcpkg-daily.ps1` | 09:00 | `vcpkg-daily.log` |
 | `org.visualboyadvance-m.vcpkg-daily-android` | `vcpkg-daily.ps1 --android` | 13:00 | `vcpkg-daily-android.log` |
 | `org.visualboyadvance-m.nightly-android` | `build-nightly.ps1 --android` | 23:00 | `build-nightly-android.log` |
+| `org.visualboyadvance-m.nightly-mac` | `../mac-nightly-builder/builder` | 23:00 | `builder.log` |
+
+The macOS nightly is the `builder` script of the `mac-nightly-builder`
+checkout next to this one. It writes and rotates `builder.log` itself, and
+runs under a zsh login shell. `update-repos.ps1` pulls that checkout on the
+machines that have it.
 
 The times are the Mac's local time. A run missed while the Mac was asleep
 starts when it wakes.

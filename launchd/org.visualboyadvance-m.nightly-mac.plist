@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily at 23:00: the macOS nightly, the builder script of the
+  mac-nightly-builder checkout next to this one.
+
+  A template: setup.ps1 (or the sed line in README.md) fills in @USER@,
+  @HOME@ and @REPO@ and installs the result in /Library/LaunchDaemons. A
+  daemon rather than a LaunchAgent, so that it runs with nobody logged in, as
+  the Windows tasks and the Linux units do; UserName runs it as the builder's
+  user, not root.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.visualboyadvance-m.nightly-mac</string>
+
+    <key>UserName</key>
+    <string>@USER@</string>
+
+    <key>WorkingDirectory</key>
+    <string>@HOME@</string>
+
+    <!-- launchd gives a job almost no environment. These are what the
+         scripts need: the build tools on PATH, from Nix, Homebrew or
+         MacPorts, whichever the machine has. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>@HOME@</string>
+        <key>USER</key>
+        <string>@USER@</string>
+        <key>LC_ALL</key>
+        <string>C</string>
+        <key>TZ</key>
+        <string>UTC</string>
+        <key>PATH</key>
+        <string>@HOME@/.nix-profile/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- With zsh, which the builder is written for, as a login shell, as the
+         LaunchAgent this replaces ran it: the builder has always had the
+         user's login environment on top of the one above. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-l</string>
+        <string>-c</string>
+        <string>exec /bin/zsh "${0%/*}/mac-nightly-builder/builder"</string>
+        <string>@REPO@</string>
+    </array>
+
+    <!-- The builder appends everything it does to ~/logs/builder.log itself,
+         through tee, and rotates that log; its stdout is the same text again.
+         Only what fails before it starts logging goes to stderr. -->
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>@HOME@/logs/builder.log</string>
+
+    <!-- Local time. A run missed while the machine slept starts on wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>23</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+</dict>
+</plist>
