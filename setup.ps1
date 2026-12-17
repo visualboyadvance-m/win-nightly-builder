@@ -345,8 +345,8 @@ function install-launchddaemon([string]$label, [string]$user) {
 
 if ($iswindows) {
     foreach ($script in 'register-update-repos-task.ps1', 'register-msys2-update-task.ps1',
-                        'register-update-scoop.ps1', 'register-update-winget.ps1',
-                        'register-update-vs.ps1', 'register-weekly-reboot.ps1') {
+                        'register-update-scoop.ps1', 'register-update-winget-user.ps1',
+                        'register-update-winget.ps1', 'register-update-vs.ps1', 'register-weekly-reboot.ps1') {
         & (join-path $PSScriptRoot $script)
     }
 }

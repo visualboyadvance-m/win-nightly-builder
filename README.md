@@ -229,10 +229,17 @@ the deadline, then gives up until next week.
 | `-deadline` | When to stop waiting. Default 12:30 today. |
 | `-whatif` | Report what would happen, and restart nothing. |
 
-### update-vs.ps1, update-winget.ps1, update-scoop.ps1, msys2-update.ps1 (Windows)
+### update-vs.ps1, update-winget.ps1, update-winget-user.ps1, update-scoop.ps1, msys2-update.ps1 (Windows)
 
 These upgrade the build tools: Visual Studio, winget packages, scoop packages,
 and MSYS2 (`pacman -Syu`). They take no options.
+
+winget refuses to upgrade the user's portable packages, such as ccache and
+ninja, from an elevated process. So `update-winget.ps1` runs elevated and
+upgrades the rest, its log saying "not permitted from an administrator context"
+for each portable package with an upgrade, and then starts the task for
+`update-winget-user.ps1`, which upgrades only the portable ones and is not
+elevated.
 
 ### run-tests.ps1
 
@@ -307,6 +314,7 @@ PowerShell.
 | VBAM Hourly Update Repos | `update-repos.ps1` | hourly | `update-repos.log` | `register-update-repos-task.ps1` (setup) |
 | VBAM Visual Studio Nightly Upgrade | `update-vs.ps1` | 08:00 | `update-vs.log` | `register-update-vs.ps1` (setup) |
 | VBAM winget Nightly Upgrade | `update-winget.ps1` | 09:00 | `update-winget.log` | `register-update-winget.ps1` (setup) |
+| VBAM winget User Nightly Upgrade (not elevated) | `update-winget-user.ps1` | after the one above | `update-winget-user.log` | `register-update-winget-user.ps1` (setup) |
 | VBAM scoop Nightly Upgrade | `update-scoop.ps1` | 10:00 | `update-scoop.log` | `register-update-scoop.ps1` (setup) |
 | MSYS2 Daily Update | `msys2-update.ps1` | 12:00 | `msys2-update.log` | `register-msys2-update-task.ps1` (setup) |
 | VBAM vcpkg Daily Upgrade | `vcpkg-daily.ps1` | 13:00 | `vcpkg-daily.log` | `register-vcpkg-task.ps1` |
