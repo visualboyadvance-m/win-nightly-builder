@@ -3,6 +3,9 @@ import-module -force "$psscriptroot/vbam-builder.psm1"
 # Temporary files under the tree Defender excludes; see set-buildtemp.
 set-buildtemp
 
+# builder.yml's build-jobs.daily, if it sets one; see set-buildjobs.
+set-buildjobs daily | out-null
+
 $erroractionpreference = 'stop'
 $progresspreference    = 'silentlycontinue'
 

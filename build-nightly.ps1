@@ -3,6 +3,10 @@ import-module -force "$psscriptroot/vbam-builder.psm1"
 # Temporary files under the tree Defender excludes; see set-buildtemp.
 set-buildtemp
 
+# builder.yml's build-jobs.nightly, for vcpkg here and for ninja below; see
+# set-buildjobs.
+$build_jobs = set-buildjobs nightly
+
 #$erroractionpreference = 'stop'
 $progresspreference    = 'silentlycontinue'
 
@@ -318,7 +322,7 @@ foreach ($item in $plan) {
 	continue
     }
 
-    ninja
+    if ($build_jobs -gt 0) { ninja -j $build_jobs } else { ninja }
 
     if ($LASTEXITCODE -ne 0) {
 	$build_failures += "${triplet}: ninja exited $LASTEXITCODE"

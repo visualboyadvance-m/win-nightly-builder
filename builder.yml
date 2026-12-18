@@ -389,6 +389,18 @@ master-overlay-ports:
       file:    include/wx/version.h
       pattern: '(?m)^[ \t]*#[ \t]*define[ \t]+wxVERSION_STRING[ \t]+wxT\("wxWidgets[ \t]+(\d+(?:\.\d+)+)'
 
+# How many compile jobs each kind of run may have going at once: vcpkg's
+# (VCPKG_MAX_CONCURRENCY, which the nightly's configure step also runs vcpkg
+# under) and, for the nightly, ninja's -j. 0 leaves both at their default, the
+# core count plus one.
+#
+# A builder short of memory for its core count lowers these in its
+# local-build.yml. The 8-core, 8 GB arm64 VM's daily ran out of memory
+# compiling qtbase at -j9 on 2026-12-17.
+build-jobs:
+  daily:   0
+  nightly: 0
+
 # What fixes a master overlay port whose update does not build: Claude Code in
 # batch mode, under the account the builder runs as, with every permission
 # granted -- nobody is there to answer a prompt.

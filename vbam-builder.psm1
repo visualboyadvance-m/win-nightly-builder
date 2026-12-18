@@ -91,7 +91,7 @@ function install-setupmodules {
 $BUILDER_CONFIG_KEYS = @{
     ''                       = 'triplets','android-triplets','primary-triplet','msvc-toolkits','targets',
                                'port-features','dep-ports','skip-ports','host-dep-ports','overlay-ports',
-                               'master-overlay-ports','port-fixer'
+                               'master-overlay-ports','build-jobs','port-fixer'
     'triplets'               = 'windows','linux','macos'
     'primary-triplet'        = 'windows','linux','macos'
     'port-features[].target' = 'remove','add'
@@ -102,6 +102,7 @@ $BUILDER_CONFIG_KEYS = @{
                                'submodules','version','spec'
     'submodules[]'           = 'path','upstream','ref-var','sha512-var'
     'version'                = 'file','pattern'
+    'build-jobs'             = 'daily','nightly'
     'port-fixer'             = 'command','attempts','timeout-minutes','model'
 }
 
@@ -220,7 +221,7 @@ function read-configfile([string]$path) {
 
     assert-configkeys $config '' '' $file
 
-    foreach ($section in 'triplets','primary-triplet','dep-ports','port-fixer') {
+    foreach ($section in 'triplets','primary-triplet','dep-ports','build-jobs','port-fixer') {
         assert-configkeys (get-configvalue $config $section) $section $section $file
     }
 
@@ -459,6 +460,23 @@ function get-builderlists {
 
     $lists.MASTER_OVERLAY_PORTS = @(get-masteroverlayconfig (get-configvalue $config 'master-overlay-ports') $lists.OVERLAYS)
 
+    # 0, or the key left out, is no limit.
+    $jobs = get-configvalue $config 'build-jobs'
+
+    $lists.BUILD_JOBS = [ordered]@{}
+
+    foreach ($run in 'daily','nightly') {
+        $value = $(if ($jobs) { $jobs[$run] })
+
+        if ($null -eq $value -or "$value" -eq '') { $lists.BUILD_JOBS[$run] = 0; continue }
+
+        if ("$value" -notmatch '^\d+$') {
+            throw "builder.yml: build-jobs.$run has to be a whole number of jobs, 0 for no limit, not '$value'"
+        }
+
+        $lists.BUILD_JOBS[$run] = [int]"$value"
+    }
+
     $fixer = get-configvalue $config 'port-fixer'
 
     $lists.PORT_FIXER = [PSCustomObject]@{
@@ -690,6 +708,23 @@ function set-buildtemp {
     if (-not (test-path $dir)) { ni -it dir $dir -force | out-null }
 
     $env:TEMP = $env:TMP = (resolve-path $dir).providerpath
+}
+
+# Limit the compile jobs this run starts to what builder.yml's build-jobs
+# gives $run, daily or nightly, by setting VCPKG_MAX_CONCURRENCY for it and
+# everything it starts. Returns the limit, 0 for none, for the nightly to give
+# ninja as well.
+#
+# Called at the top of a build script, before the first enter-buildenv: on
+# Windows that saves the environment the build is restored to, and a variable
+# set after it would not survive the first restore. Not when the module loads,
+# so that an interactive session keeps whatever it has.
+function set-buildjobs([validateset('daily','nightly')][string]$run) {
+    $jobs = $script:BUILD_JOBS[$run]
+
+    if ($jobs -gt 0) { $env:VCPKG_MAX_CONCURRENCY = "$jobs" }
+
+    $jobs
 }
 
 # Run vcpkg without letting a progress line abort the caller.
@@ -3682,6 +3717,7 @@ function get-hosttools         { $script:HOST_DEP_PORTS }
 function get-hosttoolnames     { $script:HOST_DEP_PORT_NAMES }
 function get-primarytriplet    { $script:PRIMARY_TRIPLET }
 function get-masteroverlayports { $script:MASTER_OVERLAY_PORTS }
+function get-buildjobs         { $script:BUILD_JOBS }
 function get-portfixer         { $script:PORT_FIXER }
 function get-builderconfigpath { $script:BUILDER_CONFIG_PATH }
 
@@ -3735,14 +3771,14 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              get-packagestamps,save-buildlogs, `
 		              convertfrom-sftplisting,test-publishneeded,get-remotepackages, `
 		              test-wholerun,get-gitlockpath,test-gitlock,get-vcpkgtrees, `
-		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git,set-buildtemp, `
+		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git,set-buildtemp,set-buildjobs, `
 		              update-checkout,lock-git,unlock-git, `
 		              get-root,get-reposroot,get-triplets,get-androidtriplets,get-buildhosts, `
 		              get-toolkits,get-overlayports,get-overlays,get-lowdiskgb, `
 		              get-qtfeatures,get-commonqtfeatures,get-androidqtfeatures, `
 		              get-skipports,get-targets,get-triplettargets,get-portnames,get-androidportnames,get-allportnames, `
 		              get-hosttools,get-hosttoolnames,get-primarytriplet,get-masteroverlayports, `
-		              get-portfixer,get-builderconfigpath,get-builderlists,read-builderconfig, `
+		              get-buildjobs,get-portfixer,get-builderconfigpath,get-builderlists,read-builderconfig, `
 		              get-builderplatform,get-builderarch,update-masteroverlayport,test-overlayport, `
 		              set-contentlf `
 		    -alias vcpkg,ebe,xbe,rt,ght,gdp,ghdp,ghp,gpf,uht,gpstamp,sbl,cfsl,tpn, `

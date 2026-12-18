@@ -68,7 +68,7 @@ describe 'builder.yml' {
     it 'parses, and has every section the module reads' {
         foreach ($key in 'triplets','android-triplets','primary-triplet','msvc-toolkits','port-features',
                          'targets','dep-ports','skip-ports','host-dep-ports','overlay-ports',
-                         'master-overlay-ports','port-fixer') {
+                         'master-overlay-ports','build-jobs','port-fixer') {
             $script:config.contains($key) | should -betrue -because "$key is read by the module"
         }
     }
@@ -512,6 +512,31 @@ describe 'local-build.yml' {
 
         (get-builderlists -config (read-builderconfig $script:base -nolocal) -platform windows -arch x64).PRIMARY_TRIPLET |
             should -be 'x64-windows-static'
+    }
+
+    it 'limits the jobs of one kind of run and not the other' {
+        (get-builderlists -config (read-builderconfig $script:base) -platform linux -arch arm64).BUILD_JOBS.daily |
+            should -be 0
+
+        write_local "build-jobs:`n  daily: 4`n"
+
+        $l = get-builderlists -config (read-builderconfig $script:base) -platform linux -arch arm64
+
+        $l.BUILD_JOBS.daily   | should -be 4
+        $l.BUILD_JOBS.nightly | should -be 0
+    }
+
+    it 'takes only a whole number of jobs' {
+        write_local "build-jobs:`n  nightly: lots`n"
+
+        { get-builderlists -config (read-builderconfig $script:base) -platform linux -arch arm64 } |
+            should -throw "builder.yml: build-jobs.nightly has to be a whole number of jobs*"
+    }
+
+    it 'names itself in an unknown build-jobs key' {
+        write_local "build-jobs:`n  dialy: 4`n"
+
+        { read-builderconfig $script:base } | should -throw "local-build.yml: unknown key 'dialy' under build-jobs*"
     }
 
     it 'names itself in an unknown key' {

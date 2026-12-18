@@ -85,6 +85,7 @@ own comments explain why each list holds what it does. In outline:
 | `host-dep-ports:` | Build tools, built only for the triplets that can host a build. |
 | `overlay-ports:` | The overlay repos. Each has a `name:` and a `directory-path:`, which can be absolute, start with `~`, or be relative to this directory. The first is the one builds use; `VCPKG_OVERLAY_PORTS` overrides it. |
 | `master-overlay-ports:` | Overlay ports pinned to a commit on an upstream branch and moved to its head by every daily. See [Master overlay ports](#master-overlay-ports). |
+| `build-jobs:` | How many compile jobs the `daily` and the `nightly` may run at once: vcpkg's, through `VCPKG_MAX_CONCURRENCY`, and the nightly's ninja. `0` leaves them at the default, the core count plus one. |
 | `port-fixer:` | The Claude Code command that fixes a master port update that doesn't build: `command`, `attempts`, `timeout-minutes` and `model`. |
 
 Quote any port spec that has features, as in `'liblzma[tools]'`. An unquoted
