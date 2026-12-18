@@ -55,6 +55,7 @@ Under the root:
   the LaunchAgents in `~/Library/LaunchAgents` that ran those or the
   `mac-nightly-builder` builder. If one of them ran the daily or the nightly,
   it installs that job's daemon in its place, so the machine keeps running it.
+  Every daemon already installed is brought up to date with its template.
 - **Keeps the machine itself in order, and moves old cron jobs to systemd
   timers** (Linux only). See [Linux: systemd units](#linux-systemd-units).
 

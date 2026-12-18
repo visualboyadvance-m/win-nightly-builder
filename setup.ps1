@@ -550,6 +550,16 @@ elseif ($ismacos) {
 
         "LaunchAgent: replaced '$($agent.Label)' with $daemon."
     }
+
+    # Every other daemon installed from a template here, the daily and the
+    # nightly included, is brought up to date with its template, so a fix to one
+    # reaches the machines already running it. Which of them a machine runs is
+    # still decided by hand: one not installed is left out.
+    foreach ($template in @(get-childitem (join-path $PSScriptRoot 'launchd') -filter *.plist)) {
+        if (test-path "/Library/LaunchDaemons/$($template.name)") {
+            install-launchddaemon -label $template.basename -user $user
+        }
+    }
 }
 
 if ($iswindows) { 'DONE! Reboot to apply the page file.' } else { 'DONE!' }
