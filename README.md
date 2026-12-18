@@ -423,7 +423,9 @@ Output is appended to `~/logs/`. `setup.ps1` installs and loads
 
 The macOS nightly is the `builder` script of the `mac-nightly-builder`
 checkout next to this one. It writes and rotates `builder.log` itself, and
-runs under a zsh login shell. `update-repos.ps1` pulls that checkout on the
+runs under a zsh login shell. Its daemon sets `SessionCreate`, so the job gets
+a security session of its own with the user's keychain search list; without
+it, codesign can't find the signing identity in the login keychain. `update-repos.ps1` pulls that checkout on the
 machines that have it.
 
 The times are the Mac's local time. A run missed while the Mac was asleep

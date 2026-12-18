@@ -21,6 +21,15 @@
     <key>WorkingDirectory</key>
     <string>@HOME@</string>
 
+    <!-- Its own security session, for code signing. A daemon otherwise gets
+         the system keychain search list, without the user's login keychain,
+         so codesign finds no signing identity even once the builder has
+         unlocked that keychain ("The specified item could not be found in
+         the keychain"); naming the keychain with codesign keychain does not
+         help. In a session of its own the job gets the user's search list. -->
+    <key>SessionCreate</key>
+    <true/>
+
     <!-- launchd gives a job almost no environment. These are what the
          scripts need: the build tools on PATH, from Nix, Homebrew or
          MacPorts, whichever the machine has. -->
