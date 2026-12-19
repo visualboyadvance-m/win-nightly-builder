@@ -426,8 +426,18 @@ The macOS nightly is the `builder` script of the `mac-nightly-builder`
 checkout next to this one. It writes and rotates `builder.log` itself, and
 runs under a zsh login shell. Its daemon sets `SessionCreate`, so the job gets
 a security session of its own with the user's keychain search list; without
-it, codesign can't find the signing identity in the login keychain. `update-repos.ps1` pulls that checkout on the
-machines that have it.
+it, codesign can't find the signing identity in the login keychain.
+`update-repos.ps1` pulls that checkout on the machines that have it.
+
+The notarization step reads the `AC_PASSWORD` notarytool profile. By default
+`notarytool store-credentials` keeps it in the data protection keychain, which
+only a logged-in session has, so the daemon can't read it there. Store it in
+the login keychain file instead, once, from a logged-in session:
+
+```sh
+xcrun notarytool store-credentials AC_PASSWORD --apple-id <Apple ID> \
+    --team-id <team ID> --keychain ~/Library/Keychains/login.keychain-db
+```
 
 The times are the Mac's local time. A run missed while the Mac was asleep
 starts when it wakes.
