@@ -696,9 +696,9 @@ set-alias -force vcpkg (join-path $env:VCPKG_ROOT $(if ($iswindows) { 'vcpkg.exe
 # in RAM on posixsh.org, with systemd's per-user quota of 80% of it, and the
 # daily's staging alone reaches 6.5 GB. The Android daily of 2026-12-09 failed
 # to pack x86-android on "Disk quota exceeded" there, and starved the host's
-# VMs of memory. Only TEMP and TMP move: TMPDIR, and so GetTempPath() and the
-# run locks under it, stay where every other run, manual or scheduled, looks
-# for them.
+# VMs of memory. Only TEMP and TMP move. The run locks do not follow them:
+# get-lockdir keeps those where every other run, manual or scheduled, looks for
+# them.
 #
 # Called at the top of a build script rather than when the module loads, so
 # that an interactive session importing the module keeps its own TEMP.
@@ -1213,8 +1213,34 @@ function get-gitlockpath([string]$path, [string]$kind = 'git') {
 	[Security.Cryptography.SHA256]::Create().ComputeHash(
 	    [Text.Encoding]::UTF8.GetBytes($key))).Replace('-', '').Substring(0, 16)
 
+    join-path (get-lockdir) "vbam-$kind-$hash.lock"
+}
 
-    join-path ([IO.Path]::GetTempPath()) "vbam-$kind-$hash.lock"
+# The directory the run locks live in: the same one for every run, whatever
+# TEMP it has.
+#
+# GetTempPath() alone is not that on Windows, where it reads TMP, and
+# set-buildtemp moves TMP into the source tree for a build run and not for
+# update-repos. From 2026-12-01 to 2026-12-23 the daily and the nightly took
+# their locks under C:\source\repos\.tmp and update-repos looked for them in
+# AppData\Local\Temp, so the hourly pull never once skipped a tree a run was
+# building out of, and on 12-20 it raced the daily's pull of vcpkg-overlay into
+# "Cannot rebase onto multiple branches". The TEMP saved in the user's
+# environment is what every process of this user starts with, and nothing a
+# run sets for itself changes it. Elsewhere there is no such thing, and
+# GetTempPath() reads TMPDIR, which set-buildtemp leaves alone.
+function get-lockdir {
+    if ($iswindows -or $env:OS -eq 'Windows_NT') {
+	$saved = [Environment]::GetEnvironmentVariable('TEMP', 'User')
+
+	if ($saved) {
+	    $saved = [Environment]::ExpandEnvironmentVariables($saved)
+
+	    if (test-path -pathtype container $saved) { return $saved }
+	}
+    }
+
+    [IO.Path]::GetTempPath()
 }
 
 # Whether this process is already holding that lock, so it never goes asking

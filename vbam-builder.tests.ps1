@@ -2008,6 +2008,31 @@ describe 'get-vcpkgtrees' {
     }
 }
 
+describe 'get-gitlockpath' {
+
+    beforeall {
+        $script:saved_temp = $env:TEMP
+        $script:saved_tmp  = $env:TMP
+    }
+
+    aftereach {
+        $env:TEMP = $script:saved_temp
+        $env:TMP  = $script:saved_tmp
+    }
+
+    it 'does not move with set-buildtemp' {
+        # update-repos never calls set-buildtemp and the daily and the nightly
+        # do. A lock that followed TEMP put the two sides in different
+        # directories, and the hourly pull ran straight through every build
+        # from 2026-12-01 to 2026-12-23.
+        $before = get-gitlockpath $script:temp_dir 'inuse'
+
+        $env:TEMP = $env:TMP = join-path $script:temp_dir 'buildtemp'
+
+        get-gitlockpath $script:temp_dir 'inuse' | should -be $before
+    }
+}
+
 describe 'lock-git kinds' {
 
     beforeeach {
