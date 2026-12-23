@@ -39,8 +39,10 @@ Under the root:
 
 `setup.ps1` is safe to run again. It does the following:
 
-- **Installs the PowerShell modules:** `powershell-yaml` everywhere, and
-  `ThreadJob` for Windows PowerShell, which doesn't have it built in.
+- **Installs the PowerShell modules:** `powershell-yaml` and Pester 5 or later
+  everywhere, and `ThreadJob` for Windows PowerShell, which doesn't have it
+  built in. Windows PowerShell comes with Pester 3.4, which can't run the
+  tests.
   - On Windows it relaunches itself elevated, in Windows PowerShell, so the
     modules go under `C:\Program Files\WindowsPowerShell\Modules`, where both
     editions find them.

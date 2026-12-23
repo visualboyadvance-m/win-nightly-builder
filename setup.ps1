@@ -113,10 +113,19 @@ if ($iswindows) {
 # platform. ThreadJob is what the daily packs and uploads with: built into
 # pwsh, a gallery module for Windows PowerShell, which is what the Windows
 # tasks run. It ships under two names; the daily takes either.
+#
+# Pester runs the *.tests.ps1, which are written for Pester 5 and later.
+# Windows ships Pester 3.4 with Windows PowerShell, which cannot run them, and
+# signed by a different certificate than the gallery's, so installing over it
+# needs -SkipPublisherCheck.
+
+$MIN_PESTER = [version]'5.0'
 
 function get-missingmodules {
     @(
         if (-not (get-module -listavailable powershell-yaml)) { 'powershell-yaml' }
+
+        if (-not (get-module -listavailable pester | ?{ $_.version -ge $script:MIN_PESTER })) { 'Pester' }
 
         if ($PSVersionTable.PSEdition -ne 'Core' -and
             -not (get-module -listavailable microsoft.powershell.threadjob, threadjob)) {
@@ -143,7 +152,11 @@ function install-gallerymodules([string[]]$names, [string]$scope) {
         "Installing the PowerShell module $name for $(if ($scope -eq 'AllUsers') { 'all users' } else { 'this user' })."
 
         if (get-command install-module -ea ignore) {
-            install-module $name -repository psgallery -scope $scope -force
+            $extra = @{}
+
+            if ($name -eq 'Pester') { $extra.SkipPublisherCheck = $true }
+
+            install-module $name -repository psgallery -scope $scope -force @extra
         }
         else {
             install-psresource $name -repository psgallery -scope $scope -trustrepository
