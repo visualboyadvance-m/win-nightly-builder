@@ -798,8 +798,9 @@ if (-not $env:VCPKG_OVERLAY_PORTS) {
     $env:VCPKG_OVERLAY_PORTS = $OVERLAY_PORTS
 }
 
-# The overlay's triplets directory holds riscv64-android, which vcpkg itself has
-# no triplet for.  On Windows enter-buildenv points VCPKG_OVERLAY_TRIPLETS at a
+# The overlay's triplets directory holds the Android triplets: riscv64-android,
+# which vcpkg itself has no triplet for, and the other four, which turn off C++
+# module scanning that CMake 4.5 gets wrong for the NDK.  On Windows enter-buildenv points VCPKG_OVERLAY_TRIPLETS at a
 # per-toolkit directory instead, so leave it alone there.
 if ((-not $iswindows) -and (-not $env:VCPKG_OVERLAY_TRIPLETS)) {
     $env:VCPKG_OVERLAY_TRIPLETS = join-path $OVERLAY_PORTS 'triplets/community'
@@ -1895,8 +1896,8 @@ function get-installplan([alias('t')][string]$triplet, [alias('ht')][string]$hos
         return $script:host_plans[$key]
     }
 
-    # riscv64-android has no triplet in vcpkg itself, only in the overlay, and
-    # on Windows VCPKG_OVERLAY_TRIPLETS points at the per-toolkit directory
+    # riscv64-android has no triplet in vcpkg itself, only in the overlay, the
+    # overlay overrides vcpkg's other Android triplets, and on Windows VCPKG_OVERLAY_TRIPLETS points at the per-toolkit directory
     # instead. Name the overlay's own triplets directory for the plan so all
     # five Android triplets resolve on every platform: vcpkg reads this
     # alongside the environment, and repeating a directory it already has
