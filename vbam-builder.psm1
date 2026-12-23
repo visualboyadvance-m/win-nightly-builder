@@ -782,6 +782,16 @@ function invoke-git {
     git @args 2>&1 | %{ "$_" }
 }
 
+# No vcpkg telemetry. Each vcpkg command starts a detached
+# `vcpkg z-upload-metrics` on its way out, and that child inherits the open
+# installed/vcpkg/vcpkg-running.lock and keeps holding it until the upload is
+# done. So the run's next vcpkg command waits on the lock -- every command of
+# every daily did, a moment at a time -- and when an upload is slow it gives up
+# with "failed to take lock, another vcpkg may be running against the same
+# directory" and the port fails: 2 of them on 2026-12-20 and 13 on 12-23 on
+# the Intel Mac mini, with nothing else running vcpkg there.
+$env:VCPKG_DISABLE_METRICS = '1'
+
 # The overlay repo, used on every platform. $OVERLAY_PORTS is builder.yml's
 # overlay-ports.
 if (-not $env:VCPKG_OVERLAY_PORTS) {
