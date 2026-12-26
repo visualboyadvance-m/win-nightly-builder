@@ -306,7 +306,15 @@ skip-ports:
   # how the problem announced itself: qtbase took icu among its default
   # features, and vcpkg's icu port cannot reach i686 from an x86_64 host. Every
   # daily between 2026-11-12 and 2026-11-17 failed on it.
-  xp: [qtbase, qttools]
+  #
+  # vulkan and openal-soft are the emulator's own choice: it keeps
+  # ENABLE_VULKAN off on 32 bit Windows, there being no Vulkan driver for XP,
+  # and ENABLE_OPENAL off for 32 bit MinGW, OpenAL Soft needing avrt.dll, which
+  # XP has not got -- so it asks vcpkg for neither there. Both still took an
+  # XP patch in the overlay only to keep a build nobody used going:
+  # vulkan-loader's InitOnceExecuteOnce() and openal-soft's
+  # WC_ERR_INVALID_CHARS are Vista and later.
+  xp: [qtbase, qttools, vulkan, openal-soft]
 
   # The updater's HTTP client, which these have from the OS. See the note on
   # curl under dep-ports.

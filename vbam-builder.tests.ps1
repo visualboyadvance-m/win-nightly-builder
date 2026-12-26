@@ -1200,16 +1200,20 @@ describe 'get-depports' {
             should -be @('sdl3[vulkan,libusb]')
     }
 
-    it 'drops the Qt ports for the XP target' {
+    it 'drops the skipped ports for the XP target' {
         # Qt 6 wants Windows 10 1809 or later, so a Qt package for the XP
-        # triplet could not be used by anything that runs there.
+        # triplet could not be used by anything that runs there; the emulator
+        # builds neither Vulkan nor OpenAL Soft into it. See skip-ports.
         $xp = port_names (get-depports 'x86-mingw-static')
 
         foreach ($port in (get-skipports xp)) { $xp | should -not -contain $port }
     }
 
-    it 'keeps the Qt ports everywhere else' {
-        foreach ($port in (get-skipports xp)) {
+    it 'keeps the skipped ports everywhere else' {
+        # The skipped ports this host's lists hold: vulkan is in the Windows
+        # and Linux lists and not the macOS one, which has vulkan-headers and
+        # moltenvk in its place.
+        foreach ($port in (get-skipports xp | ?{ $_ -in (get-portnames) })) {
             port_names (get-depports 'x64-windows-static') | should -contain $port
             port_names (get-depports 'x64-mingw-static')   | should -contain $port
         }
@@ -1271,7 +1275,10 @@ describe 'get-depports' {
         # (and curl, which the XP triplet has and the others do not)
         $xp = @($xp | ?{ $_ -notlike 'curl*' })
 
-        $xp.Count | should -be ($full.Count - @(get-skipports xp).Count)
+        # Only the skipped ports this host's lists hold come off; see above.
+        $skipped = @(get-skipports xp | ?{ $_ -in (get-portnames) })
+
+        $xp.Count | should -be ($full.Count - $skipped.Count)
 
         @($xp | ?{ $_ -notlike 'sdl3*' }) |
             should -be @($full | ?{ $_ -notlike 'sdl3*' -and

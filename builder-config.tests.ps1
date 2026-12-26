@@ -192,7 +192,7 @@ describe 'get-builderlists: the lists match what the module had' {
 
             $l.COMMON_QT_FEATURES | should -be $script:common_qt
             $l.HOST_DEP_PORTS     | should -be @('glslang[tools]')
-            $l.SKIP_PORTS['xp']      | should -be @('qtbase','qttools')
+            $l.SKIP_PORTS['xp']      | should -be @('qtbase','qttools','vulkan','openal-soft')
             $l.SKIP_PORTS['os-http'] | should -be @('curl')
             $l.TOOLKITS           | should -be @('v143')
             $l.TARGET_SPECS['xp']['sdl3'] | should -be 'sdl3[vulkan]'
