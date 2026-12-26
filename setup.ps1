@@ -267,6 +267,16 @@ if ($iswindows) {
         remove-itemproperty $k $name -ea ignore
     }
 
+    # The Visual Studio installer keeps every package it downloads, 6.9 GB of
+    # them here on 2026-12-26. Without them a repair or a new workload
+    # downloads what it needs again. weekly-cleanup.ps1 clears what is already
+    # cached.
+    'Visual Studio installer: do not keep downloaded packages'
+
+    $k = 'HKLM:\SOFTWARE\Policies\Microsoft\VisualStudio\Setup'
+    ni $k -force -ea ignore > $null
+    sp $k KeepDownloadedPayloads 0 -type dword
+
     # Defender scans every file opened or written, and a build opens and writes
     # a great many: the vcpkg trees, the nightly checkout, and the mingw
     # toolchains' headers. Downloads into vcpkg/downloads are no longer scanned,
@@ -349,7 +359,8 @@ function install-launchddaemon([string]$label, [string]$user) {
 #
 # On Windows, scheduled tasks, each registered by its own script. MSYS2, scoop,
 # winget and Visual Studio exist only there, and the weekly reboot is there
-# because Windows Update's restarts are turned off above. Elsewhere the
+# because Windows Update's restarts are turned off above. The weekly cleanup is
+# there for the caches those leave. Elsewhere the
 # builder's own job is the hourly pull of the checkouts: a systemd user timer
 # on Linux, from the units in systemd/, and a launchd daemon on macOS, from the
 # templates in launchd/. On Linux setup also keeps the journal on disk and
@@ -359,7 +370,8 @@ function install-launchddaemon([string]$label, [string]$user) {
 if ($iswindows) {
     foreach ($script in 'register-update-repos-task.ps1', 'register-msys2-update-task.ps1',
                         'register-update-scoop.ps1', 'register-update-winget-user.ps1',
-                        'register-update-winget.ps1', 'register-update-vs.ps1', 'register-weekly-reboot.ps1') {
+                        'register-update-winget.ps1', 'register-update-vs.ps1', 'register-weekly-reboot.ps1',
+                        'register-weekly-cleanup.ps1') {
         & (join-path $PSScriptRoot $script)
     }
 }

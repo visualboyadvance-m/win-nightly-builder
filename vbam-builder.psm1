@@ -1305,6 +1305,60 @@ function get-vcpkgtrees() {
     @($root) + @($script:TOOLKITS | ?{ $_ } | sort-object | %{ "$root-$_" })
 }
 
+# Empty what vcpkg leaves behind in a tree once its builds are done: the build
+# directories under buildtrees and the staged packages under packages.
+#
+# Nothing reads either after a build. The packages are packed from installed/,
+# and the one thing kept from buildtrees, a failed build's logs, is copied out by
+# save-buildlogs in the run that failed. Left alone they came to 285 GB across
+# the two trees here on 2026-12-26 -- qtbase alone 62 GB, a debug and a release
+# tree for each triplet -- against 89 GB free.
+#
+# The log files at the top of each buildtrees/<port> stay: they are small, and
+# they are what says how the last build of that port went.
+#
+# Only for a tree nothing is building in. The caller holds that tree's "inuse"
+# lock, or has found it free; a build directory removed under a running build
+# takes the build with it.
+#
+# Returns the gigabytes freed.
+function clear-vcpkgscratch([string]$root) {
+    $erroractionpreference = 'continue'
+
+    $before = get-freespace $root
+    $dirs   = @()
+
+    $buildtrees = join-path $root 'buildtrees'
+
+    if (test-path $buildtrees) {
+	$dirs += @(gci $buildtrees -directory -force -ea ignore | %{ gci $_.FullName -directory -force -ea ignore })
+    }
+
+    $packages = join-path $root 'packages'
+
+    if (test-path $packages) {
+	$dirs += @(gci $packages -directory -force -ea ignore)
+    }
+
+    foreach ($dir in $dirs) {
+	if ($iswindows -or $env:OS -eq 'Windows_NT') {
+	    # rd rather than remove-item: several times faster over a Qt build
+	    # tree, and with the \\?\ prefix it gets past MAX_PATH, which the
+	    # wxWidgets and Qt build trees do not stay under.
+	    cmd /c "rd /s /q `"\\?\$($dir.FullName)`"" 2>&1 | out-null
+	}
+	else {
+	    /bin/rm -rf $dir.FullName 2>&1 | out-null
+	}
+    }
+
+    $after = get-freespace $root
+
+    if ($null -eq $before -or $null -eq $after) { return 0 }
+
+    [math]::Max(0, [math]::Round($after - $before, 1))
+}
+
 # Below this many gigabytes free, a run says so before it starts.
 #
 # Not a limit anyone chose by measuring: it is a few times what one night's
@@ -3807,7 +3861,7 @@ export-modulemember -function enter-buildenv,exit-buildenv,resolve-triplets,get-
 		              get-dependspecs,remove-orphanpackages,get-remoteorphans, `
 		              get-packagestamps,save-buildlogs, `
 		              convertfrom-sftplisting,test-publishneeded,get-remotepackages, `
-		              test-wholerun,get-gitlockpath,test-gitlock,get-vcpkgtrees, `
+		              test-wholerun,get-gitlockpath,get-lockdir,test-gitlock,get-vcpkgtrees,clear-vcpkgscratch, `
 		              get-freespace,show-freespace,get-taskaction,invoke-vcpkg,invoke-git,set-buildtemp,set-buildjobs, `
 		              update-checkout,lock-git,unlock-git, `
 		              get-root,get-reposroot,get-triplets,get-androidtriplets,get-buildhosts, `

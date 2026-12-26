@@ -165,6 +165,12 @@ Besides the triplet options, it takes these:
 A master overlay port whose update fails is reported at the end of the run,
 and the run then fails.
 
+Once the packages are packed, the daily empties `buildtrees` and `packages` in
+each vcpkg tree it holds the lock for, keeping the log files at the top of each
+`buildtrees/<port>`. Nothing reads them after a build: the packages are packed
+from `installed`, and a failed build's logs are copied to `logs/build-failures`
+during the run.
+
 ### build-nightly.ps1
 
 The nightly. It does the following:
@@ -223,15 +229,40 @@ and runs hourly. `mac-nightly-builder`, `orgsite` (the website) and
 
 ### weekly-reboot.ps1 (Windows)
 
-This restarts the machine for Windows Update, but only when Windows says a
-restart is pending and no build is running. It waits for running builds until
-the deadline, then gives up until next week.
+This installs Windows updates and restarts the machine for them. `setup.ps1`
+sets Windows Update to download only, because Windows restarted for updates
+mid-build whatever it was told. Once no build is running, this installs what
+was downloaded and restarts if an update needs it or a restart is pending.
+It waits for running builds until the deadline, then gives up until next
+week. With nothing to install and no restart pending, it does nothing.
 
 | Parameter | Meaning |
 |-----------|---------|
 | `-poll` | How often to check for running builds. Default `00:10:00`. |
 | `-deadline` | When to stop waiting. Default 12:30 today. |
-| `-whatif` | Report what would happen, and restart nothing. |
+| `-whatif` | Report what would happen, and install and restart nothing. |
+
+### weekly-cleanup.ps1 (Windows)
+
+This frees disk space that the tools leave taken. Each step reports what it
+freed, and a step that fails doesn't stop the rest:
+
+- vcpkg's `buildtrees` and `packages`, in any tree no run is building in.
+  This covers what the nightly, `test-overlay-port.ps1` and manual runs leave.
+- scoop's old app versions and download cache.
+- MSYS2's pacman package cache.
+- Visual Studio's download cache, unless the installer is running. `setup.ps1`
+  also sets the `KeepDownloadedPayloads` policy to 0, so the installer stops
+  keeping what it downloads.
+- Files older than a week in the user's TEMP, Windows' TEMP and
+  `source/repos/.tmp`.
+- The Delivery Optimization cache.
+- Superseded Windows components (DISM `/StartComponentCleanup`, without
+  `/ResetBase`, so installed updates can still be uninstalled).
+
+| Parameter | Meaning |
+|-----------|---------|
+| `-days` | How old a file in TEMP has to be to be deleted. Default 7. |
 
 ### update-vs.ps1, update-winget.ps1, update-winget-user.ps1, update-scoop.ps1, msys2-update.ps1 (Windows)
 
@@ -325,6 +356,7 @@ PowerShell.
 | VBAM Nightly | `build-nightly.ps1` | 23:00 | `build-nightly.log` | `register-nightly-task.ps1` |
 | VBAM Nightly Intel | `build-nightly.ps1 --triplets x64-windows-static x86-mingw-static` | 23:00 | `build-nightly-intel.log` | `register-nightly-intel-task.ps1` |
 | VBAM Nightly ARM64 | `build-nightly.ps1 --triplets arm64-windows-static` | 23:00 | `build-nightly-arm64.log` | `register-nightly-arm64-task.ps1` |
+| VBAM Weekly Cleanup | `weekly-cleanup.ps1` | Sundays 05:00 | `weekly-cleanup.log` | `register-weekly-cleanup.ps1` (setup) |
 | VBAM Weekly Reboot | `weekly-reboot.ps1` | Sundays 07:00 | `weekly-reboot.log` | `register-weekly-reboot.ps1` (setup) |
 
 "(setup)" means `setup.ps1` registers the task.

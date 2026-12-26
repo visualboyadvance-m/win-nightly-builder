@@ -1283,6 +1283,15 @@ foreach ($unit in @($pack_units.values | sort-object Toolkit, Triplet)) {
 
 exit-buildenv
 
+# The build directories and staged packages, now that the zips are made from
+# installed/: see clear-vcpkgscratch. Only the trees this run holds the lock
+# for, since another run building in one is using what is in it.
+foreach ($held in @($vcpkg_tree_locks | ?{ $_.Lock })) {
+    $freed = clear-vcpkgscratch $held.Path
+
+    "INFO: cleared the buildtrees and packages of $($held.Path), $freed GB freed."
+}
+
 # The builds are done and the packages are made, so the ports tree is nobody's
 # business now: let the hourly update have it back before the uploads, which
 # take a while and do not touch it.

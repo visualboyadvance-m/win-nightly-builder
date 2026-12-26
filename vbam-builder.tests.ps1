@@ -2033,6 +2033,33 @@ describe 'get-gitlockpath' {
     }
 }
 
+describe 'clear-vcpkgscratch' {
+
+    it 'empties the build directories and packages and keeps the logs' {
+        $root = join-path $script:temp_dir "scratch-$([guid]::NewGuid())"
+
+        foreach ($dir in 'buildtrees/qtbase/x64-windows-rel/sub', 'buildtrees/qtbase/src/a.clean',
+                         'packages/qtbase_x64-windows/lib', 'installed/x64-windows/lib') {
+            ni -it dir (join-path $root $dir) -force | out-null
+        }
+
+        foreach ($file in 'buildtrees/qtbase/x64-windows-rel/sub/x.obj', 'buildtrees/qtbase/install-x64-windows-rel-out.log',
+                          'packages/qtbase_x64-windows/lib/q.lib', 'installed/x64-windows/lib/q.lib') {
+            set-content (join-path $root $file) 'x'
+        }
+
+        clear-vcpkgscratch $root | out-null
+
+        test-path (join-path $root 'buildtrees/qtbase/x64-windows-rel')                | should -befalse
+        test-path (join-path $root 'buildtrees/qtbase/src')                            | should -befalse
+        test-path (join-path $root 'packages/qtbase_x64-windows')                      | should -befalse
+        test-path (join-path $root 'buildtrees/qtbase/install-x64-windows-rel-out.log') | should -betrue
+        test-path (join-path $root 'installed/x64-windows/lib/q.lib')                  | should -betrue
+
+        ri -r -fo $root -ea ignore
+    }
+}
+
 describe 'lock-git kinds' {
 
     beforeeach {
