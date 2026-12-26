@@ -133,7 +133,7 @@ describe 'get-builderlists: the lists match what the module had' {
 
         it 'has the X11 and fontconfig set among the Qt features' {
             (lists linux x64).QT_FEATURES |
-                should -be (@($script:common_qt) + 'dbus','egl','fontconfig','xcb','xcb-sm','xcb-xlib','xrender')
+                should -be (@($script:common_qt) + 'dbus','egl','fontconfig','xcb','xcb-sm','xcb-xlib')
         }
 
         it 'puts vulkan, the loader and gtk3 in front of the common list, in that order' {

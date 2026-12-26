@@ -1387,7 +1387,7 @@ describe 'Qt feature sets' {
         }
         elseif ($islinux) {
             # Without these Qt builds a copy that cannot open a window.
-            foreach ($f in 'xcb', 'xcb-sm', 'xcb-xlib', 'xrender', 'fontconfig') {
+            foreach ($f in 'xcb', 'xcb-sm', 'xcb-xlib', 'fontconfig') {
                 (get-qtfeatures) | should -contain $f
             }
             (get-qtfeatures) | should -not -contain 'windeployqt'

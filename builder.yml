@@ -152,7 +152,7 @@ port-features:
     # fontconfig set is how Qt opens a window on Linux at all, and leaving it
     # out builds a Qt that cannot.
     windows: [windeployqt]
-    linux:   [dbus, egl, fontconfig, xcb, xcb-sm, xcb-xlib, xrender]
+    linux:   [dbus, egl, fontconfig, xcb, xcb-sm, xcb-xlib]
 
     # Android draws through GLES rather than desktop GL, so it wants egl and
     # gles2; it links no QTcpSocket, so network goes. concurrent is left
